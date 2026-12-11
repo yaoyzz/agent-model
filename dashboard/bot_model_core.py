@@ -104,6 +104,32 @@ def route_from_model_block(model_cfg: Any) -> Optional[dict]:
     return route
 
 
+NEW_RULE_PREFIX = "New rule"
+
+
+def next_rule_name(data: dict, prefix: str = NEW_RULE_PREFIX) -> str:
+    """``"New rule 0"``, ``"New rule 1"``, ... - the lowest number not used by an existing rule."""
+    taken = {str(r.get("name") or "").strip().lower() for r in data.get("rules", [])}
+    n = 0
+    while f"{prefix} {n}".lower() in taken:
+        n += 1
+    return f"{prefix} {n}"
+
+
+def routes_from_config(raw_cfg: Any) -> tuple[Optional[dict], Optional[dict]]:
+    """``(primary, fallback)`` routes of a bot's config, for building a rule from it.
+
+    Raises ``ValueError`` when the bot has no usable primary model (nothing set, or no provider).
+    """
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    primary = route_from_model_block(cfg.get("model"))
+    if not primary or not primary.get("model"):
+        raise ValueError("this bot has no model configured, so there is nothing to copy into a rule")
+    if not primary.get("provider"):
+        raise ValueError("this bot's model has no provider set; set one (hermes model) or create the rule by hand")
+    return primary, route_from_fallback(cfg.get("fallback_model"))
+
+
 def route_from_fallback(fb: Any) -> Optional[dict]:
     """First entry of ``fallback_model`` (a dict or a chain list), or ``None``."""
     if isinstance(fb, list):

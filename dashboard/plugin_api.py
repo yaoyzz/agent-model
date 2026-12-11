@@ -10,6 +10,7 @@ Routes
   PATCH  /rules/{id}            edit a rule (re-applied to its bots)
   DELETE /rules/{id}            delete a rule (its bots become unassigned, configs untouched)
   POST   /rules/{id}/apply      re-apply a rule to all its bots (fixes drift)
+  POST   /rules/from-bot        ``{bot}``: new rule "New rule N" copied from the bot's current models
   POST   /assign                move a bot               {bot, rule_id|null, index?}
   POST   /reorder               order rule cards         {order: [rule ids]}
   GET    /catalog               providers (+ models of ``?provider=``) for the rule editor
@@ -383,6 +384,37 @@ def create_rule(body: dict = Body(...)):
             _bad_request(exc)
         store.save(data)
         return _mutation_response(data)
+
+
+@router.post("/rules/from-bot")
+def create_rule_from_bot(body: dict = Body(...)):
+    """Create "New rule N" from a bot's current model + fallback and put the bot on it.
+
+    The bot's config is NOT rewritten: the rule was copied from it. If the config holds more than a
+    rule can express (e.g. a multi-entry fallback chain) the bot shows as out of sync instead of
+    silently losing those entries.
+    """
+    bot = str(body.get("bot") or "").strip()
+    bots = _bots_by_name()
+    if bot not in bots:
+        raise HTTPException(status_code=404, detail=f"unknown bot: {bot or '(empty)'}")
+    try:
+        primary, fallback = core.routes_from_config(_read_cfg(bots[bot]))
+    except ValueError as exc:
+        _bad_request(exc)
+    store = _store()
+    with core.RuleStore._lock:
+        data = store.load()
+        try:
+            rule = store.create(data, core.next_rule_name(data), primary, fallback)
+        except ValueError as exc:
+            _bad_request(exc)
+        store.assign(data, bot, rule["id"])
+        store.save(data)
+        out = _mutation_response(data, [])
+        out["rule_id"] = rule["id"]
+        out["rule_name"] = rule["name"]
+        return out
 
 
 @router.patch("/rules/{rule_id}")

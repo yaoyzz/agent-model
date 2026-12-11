@@ -2,7 +2,7 @@
 <!--
   Visual preview of the bot-model page with mock data — no Hermes needed.
   Open this file in a browser (React is loaded from esm.sh). Query flags:
-    ?theme=light    light palette        ?editor=1   open the rule editor   &dropdown=provider|model  open a dropdown
+    ?theme=light    light palette        ?editor=1   open the rule editor   &dropdown=provider|model  open a dropdown   ?drag=1|drop  drag a bot to empty space
 -->
 <html>
 <head>
@@ -76,6 +76,13 @@
         if (rule) Object.assign(bots.find(b => b.name === body.bot), { primary: rule.primary, fallback: rule.fallback })
         return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
       }
+      if (path === '/rules/from-bot') {
+        const b = bots.find(x => x.name === body.bot)
+        const taken = new Set(rules.map(r => r.name.toLowerCase())); let n = 0
+        while (taken.has('new rule ' + n)) n++
+        rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([{ id: 'r' + Date.now(), name: 'New rule ' + n, primary: b.primary, fallback: b.fallback, bots: [b.name] }])
+        return { state: state(), applied: [], rule_name: 'New rule ' + n }
+      }
       if (path === '/rules' && opts.method === 'POST') { rules.push({ id: 'r' + Date.now(), ...body, bots: [] }); return { state: state(), applied: [] } }
       if (path.startsWith('/catalog')) {
         const prov = new URLSearchParams(path.split('?')[1] || '').get('provider')
@@ -101,6 +108,13 @@
     s.src = '../dashboard/dist/index.js'
     s.onload = () => {
       createRoot(document.getElementById('root')).render(React.createElement(Page))
+      if (params.get('drag')) setTimeout(() => {
+        const ev = t => new Event(t, { bubbles: true, cancelable: true })
+        const chip = document.querySelector('section[aria-label="Unassigned bots"] .bm-chip')
+        chip.dispatchEvent(ev('dragstart'))
+        document.querySelector('.bm-rules').dispatchEvent(ev('dragover'))
+        if (params.get('drag') === 'drop') setTimeout(() => document.querySelector('.bm-rules').dispatchEvent(ev('drop')), 100)
+      }, 800)
       if (params.get('editor')) setTimeout(() => {
         const btn = [...document.querySelectorAll('button')].find(b => b.textContent.includes('New rule'))
         btn && btn.click()

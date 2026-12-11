@@ -69,6 +69,15 @@ function makeBackend() {
       if (rule) { const b = bots.find(x => x.name === body.bot); b.primary = rule.primary; b.fallback = rule.fallback }
       return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
     }
+    if (path === '/rules/from-bot') {
+      const b = bots.find(x => x.name === body.bot)
+      const taken = new Set(rules.map(r => r.name.toLowerCase()))
+      let n = 0
+      while (taken.has('new rule ' + n)) n++
+      const rule = { id: 'r' + (rules.length + 1), name: 'New rule ' + n, primary: b.primary, fallback: b.fallback, bots: [b.name] }
+      rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([rule])
+      return { state: state(), applied: [], rule_id: rule.id, rule_name: rule.name }
+    }
     if (path === '/rules' && method === 'POST') {
       rules.push({ id: 'r' + (rules.length + 1), name: body.name, primary: body.primary, fallback: body.fallback, bots: [] })
       return { state: state(), applied: [] }
@@ -241,6 +250,49 @@ async function exercise(Page, backend) {
   assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallback: OPUS })
   assert.ok(card(container, 'Legacy').querySelector('.bm-model .bm-warn--error'), 'new rule flagged')
   assert.equal(document.querySelector('.bm-modal'), null, 'editor closed')
+
+  // The header describes drag-to-create.
+  assert.match(container.querySelector('.bm-head-tip').textContent, /empty space.*New rule 0.*New rule 1/)
+
+  // Hovering a rule card or Unassigned is NOT "empty space".
+  const un = () => container.querySelector('section[aria-label="Unassigned bots"]')
+  await act(async () => {
+    fire(chip(un(), 'default'), 'dragstart')
+    fire(card(container, 'Smart'), 'dragover')
+  })
+  assert.equal(container.querySelector('.bm-root--create'), null)
+  // Empty space: highlight + preview of the name, then drop creates "New rule 0" with the bot on it.
+  const grid = container.querySelector('.bm-rules')
+  await act(async () => {
+    const over = fire(grid, 'dragover')
+    assert.equal(over.defaultPrevented, true, 'empty space accepts the drop')
+  })
+  assert.ok(container.querySelector('.bm-root--create'))
+  assert.match(container.querySelector('.bm-card--drop').textContent, /Release to create \u201CNew rule 0\u201D/)
+  await act(async () => { fire(grid, 'drop') })
+  await waitFor(() => card(container, 'New rule 0'), 'New rule 0 card')
+  assert.deepEqual(backend.calls.filter(c => c.path === '/rules/from-bot').map(c => c.body), [{ bot: 'default' }])
+  assert.ok(chip(card(container, 'New rule 0'), 'default'), 'bot moved onto its new rule')
+  assert.equal(card(container, 'New rule 0').querySelector('.bm-model-name').textContent, 'gpt-6.2-sol', 'rule copies the bot\u2019s model')
+  assert.ok([...container.querySelectorAll('.bm-toast--ok')].some(t => t.textContent.includes('Created \u201CNew rule 0\u201D with default')))
+  assert.equal(container.querySelector('.bm-root--create'), null)
+  // Next one is "New rule 1" (dropping on the page header counts as empty space too).
+  await act(async () => {
+    fire(chip(un(), 'Alpha Bot'), 'dragstart')
+    fire(container.querySelector('.bm-head'), 'dragover')
+    fire(container.querySelector('.bm-head'), 'drop')
+  })
+  await waitFor(() => card(container, 'New rule 1'), 'New rule 1 card')
+  assert.ok(chip(card(container, 'New rule 1'), 'Alpha Bot'))
+  // Dropping on Unassigned does not create anything.
+  const created = backend.calls.filter(c => c.path === '/rules/from-bot').length
+  await act(async () => {
+    fire(chip(card(container, 'New rule 1'), 'Alpha Bot'), 'dragstart')
+    fire(un(), 'dragover')
+    fire(un(), 'drop')
+  })
+  await waitFor(() => chip(un(), 'Alpha Bot'), 'alpha back in unassigned')
+  assert.equal(backend.calls.filter(c => c.path === '/rules/from-bot').length, created)
 
   await act(async () => { rootEl.unmount() })
   container.remove()

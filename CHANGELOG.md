@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Drag a bot onto empty space (outside Unassigned and the rule cards) to create a rule matching
+  its current default + fallback model. The bot joins the rule; names are "New rule 0",
+  "New rule 1", ... (lowest free number). The bot's config is left untouched.
+- The page header and the Unassigned column describe the new gesture.
+- API: `POST /rules/from-bot {bot}`.
+
 ## 0.2.0
 
 - Page title: "Power your agent teams with rule of models".

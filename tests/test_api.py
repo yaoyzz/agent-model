@@ -159,6 +159,30 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(res["state"]["rules"], [])
         self.assertEqual(self.raw("default")["model"]["default"], "gpt-5.4")
 
+    def test_create_rule_from_bot(self):
+        before = (self.home / "profiles" / "alpha" / "config.yaml").read_text(encoding="utf-8")
+        res = self.client.post(self.url("/rules/from-bot"), json={"bot": "alpha"}).json()
+        self.assertEqual(res["rule_name"], "New rule 0")
+        rule = next(r for r in res["state"]["rules"] if r["id"] == res["rule_id"])
+        self.assertEqual(rule["primary"], {"provider": "anthropic", "model": "claude-sonnet-5-5"})
+        self.assertEqual(rule["fallback"], {"provider": "openai-codex", "model": "gpt-5.4"})
+        self.assertEqual(rule["bots"], ["alpha"])
+        alpha = next(b for b in res["state"]["bots"] if b["name"] == "alpha")
+        self.assertTrue(alpha["in_sync"])
+        # The bot's config is left exactly as it was (the rule was copied from it).
+        self.assertEqual((self.home / "profiles" / "alpha" / "config.yaml").read_text(encoding="utf-8"), before)
+
+        res = self.client.post(self.url("/rules/from-bot"), json={"bot": "beta"}).json()
+        self.assertEqual(res["rule_name"], "New rule 1")
+        self.assertEqual([r["name"] for r in res["state"]["rules"]], ["New rule 0", "New rule 1"])
+        self.assertEqual(self.client.post(self.url("/rules/from-bot"), json={"bot": "ghost"}).status_code, 404)
+
+        (self.home / "profiles" / "empty").mkdir(parents=True)
+        (self.home / "profiles" / "empty" / "config.yaml").write_text("agent:\n  max_turns: 3\n", encoding="utf-8")
+        resp = self.client.post(self.url("/rules/from-bot"), json={"bot": "empty"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("no model", resp.json()["detail"])
+
     def test_check_and_catalog(self):
         ok = self.client.get(self.url("/check"), params={"provider": "anthropic", "model": "claude-opus-5-5"}).json()
         self.assertEqual(ok["health"]["status"], "ok")

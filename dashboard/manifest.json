@@ -3,7 +3,7 @@
   "label": "Bot Models",
   "description": "Model rules (default + fallback) assigned to bots by drag and drop",
   "icon": "Bot",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "tab": {
     "path": "/bot-model",
     "position": "after:skills"

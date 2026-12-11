@@ -2,6 +2,14 @@
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
+> **New: drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
+> *Unassigned* column and the rule cards, and bot-model creates a rule that matches the bot's
+> current model config (its default and fallback model) and puts the bot on it. These rules are
+> named **New rule 0**, **New rule 1**, and so on; rename them any time with *Edit*. The bot's
+> config is not rewritten, because the rule was copied from it.
+>
+> ![drag a bot onto empty space](docs/preview-drag.png)
+
 Create a **rule** (a default model plus an optional fallback model), then **drag bots** from the
 *Unassigned* column onto the rule. The plugin writes the rule's models into every member bot's
 config. Change the rule later and every bot that follows it is updated at once.
@@ -108,6 +116,7 @@ The backend is mounted at `/api/plugins/bot-model/`:
 | PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
 | DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |
 | POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |
+| POST | `/rules/from-bot` | `{bot}` create "New rule N" from the bot's current models and assign the bot |
 | POST | `/assign` | `{bot, rule_id or null}` move a bot |
 | POST | `/reorder` | `{order:[rule ids]}` |
 | GET | `/catalog[?provider=]` | providers (signed-in first) + `default_provider`, plus that provider's models newest first |

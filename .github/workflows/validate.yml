@@ -16,8 +16,15 @@ jobs:
       - name: Checkout plugin
         uses: actions/checkout@v4
 
+      - name: Verify plugin structure
+        run: |
+          pwd
+          ls -la
+          test -f plugin.yaml
+          test -f __init__.py
+
       - name: Validate Hermes plugin
         uses: NousResearch/hermes-agent/.github/actions/plugin-validate@main
         with:
-          path: plugin
+          path: .
           hermes-ref: main

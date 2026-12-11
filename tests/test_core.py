@@ -180,6 +180,23 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(core.assess_route(OPUS, retirement=boom, md_status=boom, catalog=boom)["status"], "unknown")
 
 
+class FromBotTests(unittest.TestCase):
+    def test_next_rule_name(self):
+        self.assertEqual(core.next_rule_name({"rules": []}), "New rule 0")
+        data = {"rules": [{"name": "New rule 0"}, {"name": "new rule 1"}, {"name": "New rule 3"}]}
+        self.assertEqual(core.next_rule_name(data), "New rule 2")
+
+    def test_routes_from_config(self):
+        cfg = {"model": {"default": "gpt-6.2-sol", "provider": "openai-codex", "api_mode": "x"},
+               "fallback_model": [OPUS, SOL]}
+        self.assertEqual(core.routes_from_config(cfg), (SOL, OPUS))
+        self.assertEqual(core.routes_from_config({"model": {"default": "m", "provider": "p"}}),
+                         ({"provider": "p", "model": "m"}, None))
+        for bad in ({}, {"model": "bare-model"}, {"model": {"provider": "anthropic"}}, None):
+            with self.assertRaises(ValueError):
+                core.routes_from_config(bad)
+
+
 class OrderingTests(unittest.TestCase):
     ROWS = [
         {"id": "nous", "label": "Nous", "authenticated": True},
