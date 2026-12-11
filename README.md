@@ -148,6 +148,7 @@ agent-model/
   tools/build.mjs               wraps src/ui.js for each host (no dependencies)
   tools/preview.html            open in a browser to preview the page with mock data
   tools/real-drag.mjs           native Chrome drag-and-drop check against the preview
+  catalog/agent-model.yaml      Hermes plugin catalog entry (see catalog/README.md)
   tests/                        Python (core + API) and Node (both bundles in jsdom) tests
 ```
 
