@@ -1,0 +1,23 @@
+name: Validate Hermes Plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v4
+
+      - name: Validate Hermes plugin
+        uses: NousResearch/hermes-agent/.github/actions/plugin-validate@main
+        with:
+          path: plugin
+          hermes-ref: main
