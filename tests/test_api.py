@@ -159,13 +159,43 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(res["state"]["rules"], [])
         self.assertEqual(self.raw("default")["model"]["default"], "gpt-5.4")
 
+    def test_fallback_chain_written_in_order(self):
+        chain = [{"provider": "openai-codex", "model": "gpt-6.2-sol"}, {"provider": "anthropic", "model": "claude-opus-5-5"},
+                 {"provider": "openai-codex", "model": "gpt-6-luna"}]
+        res = self.client.post(self.url("/rules"), json={
+            "name": "Chain", "primary": {"provider": "anthropic", "model": "claude-sonnet-5-5"}, "fallbacks": chain}).json()
+        rule = res["state"]["rules"][0]
+        self.assertEqual(rule["fallbacks"], chain)
+        self.assertEqual(len(rule["fallback_keys"]), 3)
+        state = self.client.get(self.url("/state?wait=1")).json()
+        self.assertEqual([state["health"][k]["status"] for k in rule["fallback_keys"]], ["ok", "ok", "ok"])
+        self.client.post(self.url("/assign"), json={"bot": "beta", "rule_id": rule["id"]})
+        self.assertEqual(self.raw("beta")["fallback_model"], chain)
+        # Hermes reads it as an ordered chain (it walks these in sequence when a model fails) ...
+        from agent.agent_init_fallback import _fallback_entries
+        self.assertEqual([(e["provider"], e["model"]) for e in _fallback_entries(self.raw("beta")["fallback_model"])],
+                         [(c["provider"], c["model"]) for c in chain])
+        # ... and its config validator accepts it.
+        from hermes_cli.config import _validate_fallback_model
+        issues = []
+        _validate_fallback_model(self.raw("beta")["fallback_model"], issues)
+        self.assertEqual([(i.severity, i.message) for i in issues], [], "no errors or warnings")
+        bad: list = []
+        _validate_fallback_model([{"model": "no-provider"}], bad)
+        self.assertTrue(bad, "validator check is live (it does report a broken chain)")
+        # Reorder + shorten: config follows; empty list removes the block.
+        res = self.client.patch(self.url(f"/rules/{rule['id']}"), json={"fallbacks": [chain[2], chain[0]]}).json()
+        self.assertEqual(self.raw("beta")["fallback_model"], [chain[2], chain[0]])
+        self.client.patch(self.url(f"/rules/{rule['id']}"), json={"fallbacks": []})
+        self.assertNotIn("fallback_model", self.raw("beta"))
+
     def test_create_rule_from_bot(self):
         before = (self.home / "profiles" / "alpha" / "config.yaml").read_text(encoding="utf-8")
         res = self.client.post(self.url("/rules/from-bot"), json={"bot": "alpha"}).json()
         self.assertEqual(res["rule_name"], "New rule 0")
         rule = next(r for r in res["state"]["rules"] if r["id"] == res["rule_id"])
         self.assertEqual(rule["primary"], {"provider": "anthropic", "model": "claude-sonnet-5-5"})
-        self.assertEqual(rule["fallback"], {"provider": "openai-codex", "model": "gpt-5.4"})
+        self.assertEqual(rule["fallbacks"], [{"provider": "openai-codex", "model": "gpt-5.4"}])
         self.assertEqual(rule["bots"], ["alpha"])
         alpha = next(b for b in res["state"]["bots"] if b["name"] == "alpha")
         self.assertTrue(alpha["in_sync"])

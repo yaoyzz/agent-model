@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+- **Unlimited fallback models.** A rule has an ordered chain of fallbacks of any length; the editor
+  can add, reorder (↑/↓) and remove them. The chain is written to `fallback_model` (one entry: a
+  dict, two or more: a list), and Hermes tries the entries in order at run time. Each entry gets
+  its own warning sign.
+- New rules start with **no** fallback model.
+- Creating a rule from a bot (drop on empty space) copies the bot's whole fallback chain.
+- Fix: providers that are only *installed*, with no account (e.g. Google AI Ultra with zero
+  accounts), no longer appear as signed in.
+- The header description is one line spanning the page; the "New rule 0, New rule 1" sentence was
+  removed from the tip.
+- API: rules/bots carry `fallbacks` + `fallback_keys` (lists). `POST/PATCH /rules` take
+  `fallbacks: [...]`; the old single `fallback` is still accepted, and stored rules are migrated
+  on load.
+
 ## 0.4.0
 
 - Page title: "Configure your agent teams".

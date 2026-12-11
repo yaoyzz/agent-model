@@ -69,15 +69,19 @@ class ApplyTests(unittest.TestCase):
     def test_apply_rule_sets_and_clears_fallback(self):
         cfg = {"model": {"default": "x", "provider": "anthropic"}, "fallback_model": [{"provider": "a", "model": "b"}],
                "agent": {"max_turns": 5}}
-        with_fb = core.apply_rule_to_config(cfg, {"primary": SOL, "fallback": OPUS})
-        self.assertEqual(with_fb["fallback_model"], OPUS)
+        with_fb = core.apply_rule_to_config(cfg, {"primary": SOL, "fallbacks": [OPUS]})
+        self.assertEqual(with_fb["fallback_model"], OPUS)          # one entry: classic dict form
         self.assertEqual(with_fb["agent"], {"max_turns": 5})
-        without = core.apply_rule_to_config(cfg, {"primary": SOL, "fallback": None})
+        chain = core.apply_rule_to_config(cfg, {"primary": SOL, "fallbacks": [OPUS, SOL, OPUS]})
+        self.assertEqual(chain["fallback_model"], [OPUS, SOL, OPUS])  # any length, order kept
+        legacy = core.apply_rule_to_config(cfg, {"primary": SOL, "fallback": OPUS})
+        self.assertEqual(legacy["fallback_model"], OPUS)
+        without = core.apply_rule_to_config(cfg, {"primary": SOL, "fallbacks": []})
         self.assertNotIn("fallback_model", without)
         self.assertIn("fallback_model", cfg, "input must not be mutated")
 
     def test_sync_detection(self):
-        rule = {"primary": SOL, "fallback": OPUS}
+        rule = {"primary": SOL, "fallbacks": [OPUS]}
         cfg = core.apply_rule_to_config({}, rule)
         self.assertTrue(core.config_matches_rule(cfg, rule))
         cfg["model"]["default"] = "gpt-6-luna"
@@ -85,8 +89,14 @@ class ApplyTests(unittest.TestCase):
         chain = core.apply_rule_to_config({}, rule)
         chain["fallback_model"] = [OPUS, SOL]
         self.assertFalse(core.config_matches_rule(chain, rule))
-        no_fb = core.apply_rule_to_config({}, {"primary": SOL, "fallback": None})
-        self.assertTrue(core.config_matches_rule(no_fb, {"primary": SOL, "fallback": None}))
+        no_fb = core.apply_rule_to_config({}, {"primary": SOL, "fallbacks": []})
+        self.assertTrue(core.config_matches_rule(no_fb, {"primary": SOL, "fallbacks": []}))
+        long_rule = {"primary": SOL, "fallbacks": [OPUS, SOL]}
+        self.assertTrue(core.config_matches_rule(core.apply_rule_to_config({}, long_rule), long_rule))
+        self.assertFalse(core.config_matches_rule({"model": {"default": "gpt-6.2-sol", "provider": "openai-codex"},
+                                                   "fallback_model": [SOL, OPUS]}, long_rule), "order matters")
+        self.assertTrue(core.config_matches_rule({"model": {"default": "gpt-6.2-sol", "provider": "openai-codex"},
+                                                  "fallback_model": [OPUS]}, rule), "list of one == dict")
 
 
 class StoreTests(unittest.TestCase):
@@ -110,8 +120,10 @@ class StoreTests(unittest.TestCase):
         self.assertIs(self.store.rule_of_bot(data, "planner"), b)
         self.store.assign(data, "planner", None)
         self.assertIsNone(self.store.rule_of_bot(data, "planner"))
-        self.store.update(data, a["id"], {"name": "Faster", "fallback": OPUS})
-        self.assertEqual(a["fallback"], OPUS)
+        self.store.update(data, a["id"], {"name": "Faster", "fallbacks": [OPUS, SOL]})
+        self.assertEqual(a["fallbacks"], [OPUS, SOL])
+        with self.assertRaises(ValueError):
+            self.store.update(data, a["id"], {"fallbacks": [OPUS, {"provider": "anthropic", "model": ""}]})
         with self.assertRaises(KeyError):
             self.store.assign(data, "planner", "nope")
         self.store.reorder(data, [b["id"], a["id"]])
@@ -121,6 +133,20 @@ class StoreTests(unittest.TestCase):
         self.assertEqual([r["name"] for r in reloaded["rules"]], ["Smart", "Faster"])
         self.store.delete(reloaded, b["id"])
         self.assertEqual(len(reloaded["rules"]), 1)
+
+    def test_old_single_fallback_is_migrated(self):
+        self.store.path.parent.mkdir(parents=True, exist_ok=True)
+        self.store.path.write_text(json.dumps({"rules": [
+            {"id": "r1", "name": "A", "primary": SOL, "fallback": OPUS, "bots": []},
+            {"id": "r2", "name": "B", "primary": SOL, "fallback": None, "bots": []}]}), encoding="utf-8")
+        data = self.store.load()
+        self.assertEqual([r["fallbacks"] for r in data["rules"]], [[OPUS], []])
+        self.assertTrue(all("fallback" not in r for r in data["rules"]))
+
+    def test_clean_routes(self):
+        self.assertEqual(core.clean_routes(None), [])
+        self.assertEqual(core.clean_routes(OPUS), [OPUS])
+        self.assertEqual(core.clean_routes([OPUS, {"provider": "", "model": ""}, SOL]), [OPUS, SOL])
 
     def test_corrupt_file_is_reported_not_overwritten(self):
         self.store.path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,9 +215,9 @@ class FromBotTests(unittest.TestCase):
     def test_routes_from_config(self):
         cfg = {"model": {"default": "gpt-6.2-sol", "provider": "openai-codex", "api_mode": "x"},
                "fallback_model": [OPUS, SOL]}
-        self.assertEqual(core.routes_from_config(cfg), (SOL, OPUS))
+        self.assertEqual(core.routes_from_config(cfg), (SOL, [OPUS, SOL]))   # whole chain
         self.assertEqual(core.routes_from_config({"model": {"default": "m", "provider": "p"}}),
-                         ({"provider": "p", "model": "m"}, None))
+                         ({"provider": "p", "model": "m"}, []))
         for bad in ({}, {"model": "bare-model"}, {"model": {"provider": "anthropic"}}, None):
             with self.assertRaises(ValueError):
                 core.routes_from_config(bad)
@@ -217,6 +243,17 @@ class OrderingTests(unittest.TestCase):
         self.assertTrue(out[0]["default"] and out[0]["signed_in"])
         self.assertTrue(out[3]["signed_in"])     # custom: last of the signed-in block
         self.assertFalse(out[4]["signed_in"])
+
+    def test_signed_in(self):
+        ultra = {"configured": True, "logged_in": False, "accounts": 0, "hint": "Run `hermes auth add google-ai-ultra` to sign in."}
+        self.assertFalse(core.is_signed_in("google-ai-ultra", ultra, True))
+        self.assertTrue(core.is_signed_in("anthropic", {"configured": True, "logged_in": True}, True))
+        self.assertTrue(core.is_signed_in("deepseek", {"configured": True, "logged_in": True}, True))  # API key
+        self.assertFalse(core.is_signed_in("some-oauth", {"configured": True, "logged_in": False}, True))
+        self.assertTrue(core.is_signed_in("custom", {"logged_in": False}, True))      # Hermes: base_url set
+        self.assertTrue(core.is_signed_in("bedrock", {"configured": True}, True))
+        self.assertFalse(core.is_signed_in("anthropic", {"logged_in": True}, False))  # Hermes said no
+        self.assertTrue(core.is_signed_in("x", None, True))                           # status unknown
 
     def test_default_provider(self):
         self.assertEqual(core.pick_default_provider(self.ROWS, "anthropic"), "anthropic")
@@ -249,7 +286,7 @@ class OrderingTests(unittest.TestCase):
 
 class StateTests(unittest.TestCase):
     def test_build_state(self):
-        data = {"rules": [{"id": "r1", "name": "Smart", "primary": OPUS, "fallback": SOL, "bots": ["a", "ghost"]}]}
+        data = {"rules": [{"id": "r1", "name": "Smart", "primary": OPUS, "fallbacks": [SOL], "bots": ["a", "ghost"]}]}
         cfgs = {
             "a": core.apply_rule_to_config({}, data["rules"][0]),
             "b": {"model": {"default": "gpt-5.4", "provider": "openai-codex"}},

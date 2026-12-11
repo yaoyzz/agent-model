@@ -49,20 +49,20 @@
       [k(DEP)]: { status: 'warning', checked: ['models.dev', 'catalog'], issues: [{ level: 'warning', code: 'deprecated', message: 'claude-opus-4-5 is marked deprecated by anthropic; it may stop working soon.' }] }
     }
     let rules = [
-      { id: 'r1', name: 'Deep thinkers', primary: OPUS, fallback: SOL, bots: ['planner', 'reviewer'] },
-      { id: 'r2', name: 'Fast & cheap', primary: LUNA, fallback: SONNET, bots: ['usage-checker'] },
-      { id: 'r3', name: 'Legacy', primary: DEP, fallback: OLD, bots: ['dmus'] }
+      { id: 'r1', name: 'Deep thinkers', primary: OPUS, fallbacks: [SOL, SONNET, LUNA], bots: ['planner', 'reviewer'] },
+      { id: 'r2', name: 'Fast & cheap', primary: LUNA, fallbacks: [SONNET], bots: ['usage-checker'] },
+      { id: 'r3', name: 'Legacy', primary: DEP, fallbacks: [OLD], bots: ['dmus'] }
     ]
     const bots = [
       ['default', SOL, null], ['planner', OPUS, SOL], ['reviewer', SONNET, SOL], ['usage-checker', LUNA, SONNET],
       ['dmus', DEP, OLD], ['blocker-resolver', OPUS, null], ['storage-manager', OLD, null], ['cache-refresher', LUNA, null]
-    ].map(([name, primary, fallback]) => ({ name, display_name: '', is_default: name === 'default', primary, fallback }))
+    ].map(([name, primary, fallback]) => ({ name, display_name: '', is_default: name === 'default', primary, fallbacks: fallback ? [fallback] : [] }))
     const state = () => ({
-      rules: rules.map(r => ({ ...r, primary_key: k(r.primary), fallback_key: k(r.fallback) })),
+      rules: rules.map(r => ({ ...r, primary_key: k(r.primary), fallback_keys: r.fallbacks.map(k) })),
       bots: bots.map(b => {
         const rule = rules.find(r => r.bots.includes(b.name))
         const drift = b.name === 'reviewer'
-        return { ...b, primary_key: k(b.primary), fallback_key: k(b.fallback), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '' }
+        return { ...b, primary_key: k(b.primary), fallback_keys: b.fallbacks.map(k), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '' }
       }),
       health, catalog_pending: false, backend_version: (Page && Page.version) || ''
     })
@@ -73,14 +73,14 @@
       if (path === '/assign') {
         rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
         const rule = rules.find(r => r.id === body.rule_id)
-        if (rule) Object.assign(bots.find(b => b.name === body.bot), { primary: rule.primary, fallback: rule.fallback })
+        if (rule) Object.assign(bots.find(b => b.name === body.bot), { primary: rule.primary, fallbacks: rule.fallbacks })
         return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
       }
       if (path === '/rules/from-bot') {
         const b = bots.find(x => x.name === body.bot)
         const taken = new Set(rules.map(r => r.name.toLowerCase())); let n = 0
         while (taken.has('new rule ' + n)) n++
-        rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([{ id: 'r' + Date.now(), name: 'New rule ' + n, primary: b.primary, fallback: b.fallback, bots: [b.name] }])
+        rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([{ id: 'r' + Date.now(), name: 'New rule ' + n, primary: b.primary, fallbacks: b.fallbacks, bots: [b.name] }])
         return { state: state(), applied: [], rule_name: 'New rule ' + n }
       }
       if (path === '/rules' && opts.method === 'POST') { rules.push({ id: 'r' + Date.now(), ...body, bots: [] }); return { state: state(), applied: [] } }
@@ -120,7 +120,7 @@
         btn && btn.click()
         setTimeout(() => {
           const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })) }
-          const inputs = document.querySelectorAll('.bm-modal input.bm-input')
+          let inputs = document.querySelectorAll('.bm-modal input.bm-input')
           const dd = params.get('dropdown')
           if (dd) {
             set(inputs[0], 'Deep thinkers')
@@ -130,7 +130,13 @@
             else setTimeout(() => down(toggles[1]), 600)
             return
           }
-          set(inputs[0], 'Archive'); set(inputs[1], 'openai-codex'); set(inputs[2], 'gpt-5.4'); set(inputs[3], 'anthropic'); set(inputs[4], 'claude-opus-5-5')
+          const add = () => [...document.querySelectorAll('.bm-modal button')].find(b => /Add (another )?fallback/.test(b.textContent)).click()
+          add(); add()
+          setTimeout(() => {
+            inputs = document.querySelectorAll('.bm-modal input.bm-input')
+            set(inputs[0], 'Archive'); set(inputs[1], 'openai-codex'); set(inputs[2], 'gpt-5.4')
+            set(inputs[3], 'anthropic'); set(inputs[4], 'claude-opus-5-5'); set(inputs[6], 'gpt-6.2-sol')
+          }, 100)
         }, 200)
       }, 600)
     }

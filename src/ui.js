@@ -92,6 +92,27 @@ function createBotModelApp(env) {
     return out
   }
 
+  function routeText(r) {
+    return (r.provider ? r.provider + ' \u00B7 ' : '') + r.model
+  }
+
+  function fallbacksOf(x) {
+    if (!x) return []
+    if (Array.isArray(x.fallbacks)) return x.fallbacks
+    return x.fallback ? [x.fallback] : []  // older backend
+  }
+
+  function fallbackKeysOf(x) {
+    if (!x) return []
+    if (Array.isArray(x.fallback_keys)) return x.fallback_keys
+    return x.fallback_key ? [x.fallback_key] : []
+  }
+
+  let routeSeq = 0
+  function editableRoute(r) {
+    return Object.assign(emptyRoute(), r || {}, { _k: 'fb' + (++routeSeq) })
+  }
+
   function isCustom(provider) {
     return /^custom/i.test(provider || '')
   }
@@ -186,7 +207,8 @@ function createBotModelApp(env) {
     const primaryHealth = health[bot.primary_key]
     const drift = rule && bot.in_sync === false
     const sub = bot.primary ? (bot.primary.provider ? bot.primary.provider + ' \u00B7 ' : '') + bot.primary.model : 'no model set'
-    const fb = bot.fallback ? 'Fallback: ' + (bot.fallback.provider ? bot.fallback.provider + ' \u00B7 ' : '') + bot.fallback.model : 'No fallback'
+    const chain = fallbacksOf(bot)
+    const fb = chain.length ? chain.map((r, i) => 'Fallback ' + (i + 1) + ': ' + routeText(r)).join('\n') : 'No fallback'
     return h('div', {
       className: cx('bm-chip', dragging && 'bm-chip--dragging', props.busy && 'bm-chip--busy'),
       draggable: !props.busy,
@@ -278,8 +300,9 @@ function createBotModelApp(env) {
     const members = rule.bots.map(n => bots[n]).filter(Boolean)
     const drifted = members.filter(b => b.in_sync === false).length
     const ph = health[rule.primary_key]
-    const fh = health[rule.fallback_key]
-    const bad = (ph && ph.status === 'error') || (fh && fh.status === 'error')
+    const fbs = fallbacksOf(rule)
+    const fkeys = fallbackKeysOf(rule)
+    const bad = (ph && ph.status === 'error') || fkeys.some(k => health[k] && health[k].status === 'error')
     return h('section', Object.assign({
       className: cx('bm-card', 'bm-zone', over && 'bm-zone--over', bad && 'bm-card--bad'),
       'aria-label': 'Rule ' + rule.name
@@ -293,7 +316,9 @@ function createBotModelApp(env) {
         h(Btn, { variant: 'ghost', disabled: busy, title: 'Edit rule', onClick: () => props.onEdit(rule) }, 'Edit'),
         h(Btn, { variant: 'ghost', disabled: busy, title: 'Delete rule', onClick: () => props.onDelete(rule) }, 'Delete'))),
     h(ModelLine, { label: 'Default', route: rule.primary, health: ph }),
-    h(ModelLine, { label: 'Fallback', route: rule.fallback, health: fh }),
+    fbs.length
+      ? fbs.map((r, i) => h(ModelLine, { key: 'fb' + i, label: fbs.length > 1 ? 'Fallback ' + (i + 1) : 'Fallback', route: r, health: health[fkeys[i]] }))
+      : h(ModelLine, { label: 'Fallback', route: null, health: null }),
     h('div', { className: 'bm-chips' },
       members.length
         ? members.map(b => h(BotChip, { key: b.name, bot: b, rule, rules: props.rules, health, busy, onMove: props.onMove }))
@@ -611,8 +636,8 @@ function createBotModelApp(env) {
     const rule = props.rule
     const [name, setName] = useState(rule ? rule.name : '')
     const [primary, setPrimary] = useState(rule ? Object.assign(emptyRoute(), rule.primary) : emptyRoute())
-    const [useFallback, setUseFallback] = useState(rule ? Boolean(rule.fallback) : true)
-    const [fallback, setFallback] = useState(rule && rule.fallback ? Object.assign(emptyRoute(), rule.fallback) : emptyRoute())
+    // New rules start with NO fallback; "+ Add fallback model" appends to the chain.
+    const [fallbacks, setFallbacks] = useState(() => fallbacksOf(rule).map(editableRoute))
     const [providers, setProviders] = useState(providerCache ? providerCache.providers : [])
     const [saving, setSaving] = useState(false)
     const [err, setErr] = useState('')
@@ -622,8 +647,18 @@ function createBotModelApp(env) {
     const applyDefault = useCallback(def => {
       if (rule || !def) return
       setPrimary(r => r.provider ? r : Object.assign({}, r, { provider: def }))
-      setFallback(r => r.provider ? r : Object.assign({}, r, { provider: def }))
     }, [rule])
+
+    const addFallback = () => setFallbacks(list => list.concat([editableRoute({ provider: (providerCache && providerCache.defaultProvider) || '' })]))
+    const setFallbackAt = (i, r) => setFallbacks(list => list.map((x, j) => j === i ? r : x))
+    const removeFallback = i => setFallbacks(list => list.filter((_x, j) => j !== i))
+    const moveFallback = (i, d) => setFallbacks(list => {
+      const j = i + d
+      if (j < 0 || j >= list.length) return list
+      const next = list.slice()
+      const t = next[i]; next[i] = next[j]; next[j] = t
+      return next
+    })
 
     useEffect(() => {
       if (providerCache) { applyDefault(providerCache.defaultProvider); return }
@@ -638,15 +673,17 @@ function createBotModelApp(env) {
       return () => { alive = false }
     }, [applyDefault])
 
+    // Entries left blank are ignored on save; half-filled ones block it.
+    const filled = fallbacks.filter(r => r.provider.trim() || r.model.trim())
     const valid = name.trim() && primary.provider.trim() && primary.model.trim() &&
-      (!useFallback || (fallback.provider.trim() && fallback.model.trim()))
+      filled.every(r => r.provider.trim() && r.model.trim())
     const members = rule ? rule.bots.length : 0
 
     const save = () => {
       if (!valid || saving) return
       setSaving(true)
       setErr('')
-      const body = { name: name.trim(), primary: routeOrNull(primary), fallback: useFallback ? routeOrNull(fallback) : null }
+      const body = { name: name.trim(), primary: routeOrNull(primary), fallbacks: filled.map(routeOrNull) }
       props.onSave(body).then(() => props.onClose()).catch(e => { setErr(errorText(e)); setSaving(false) })
     }
 
@@ -668,13 +705,19 @@ function createBotModelApp(env) {
         h('legend', null, 'Default model'),
         h(RouteFields, { value: primary, onChange: setPrimary, providers, idPrefix: 'bm-primary', required: true })),
       h('fieldset', { className: 'bm-fieldset' },
-        h('legend', null,
-          h('label', { className: 'bm-check-label' },
-            h('input', { type: 'checkbox', checked: useFallback, onChange: e => setUseFallback(e.target.checked) }),
-            ' Fallback model')),
-        useFallback
-          ? h(RouteFields, { value: fallback, onChange: setFallback, providers, idPrefix: 'bm-fallback', required: true })
-          : h('p', { className: 'bm-muted' }, 'Bots on this rule will have no fallback model (any existing fallback is removed).')),
+        h('legend', null, 'Fallback models'),
+        h('p', { className: 'bm-muted bm-fb-help' }, fallbacks.length
+          ? 'When a model fails, the agent tries the next one in this order at run time.'
+          : 'None. Bots on this rule will have no fallback model (any existing fallback is removed).'),
+        fallbacks.map((r, i) => h('div', { key: r._k, className: 'bm-fb', 'aria-label': 'Fallback ' + (i + 1) },
+          h('div', { className: 'bm-fb-head' },
+            h('span', { className: 'bm-fb-title' }, 'Fallback ' + (i + 1)),
+            h('span', { className: 'bm-fb-tools' },
+              h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: 'Try this one earlier', 'aria-label': 'Move fallback ' + (i + 1) + ' up', onClick: () => moveFallback(i, -1) }, '\u2191'),
+              h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === fallbacks.length - 1, title: 'Try this one later', 'aria-label': 'Move fallback ' + (i + 1) + ' down', onClick: () => moveFallback(i, 1) }, '\u2193'),
+              h(Btn, { variant: 'ghost', className: 'bm-icon-btn', title: 'Remove this fallback', 'aria-label': 'Remove fallback ' + (i + 1), onClick: () => removeFallback(i) }, '\u2715'))),
+          h(RouteFields, { value: r, onChange: v => setFallbackAt(i, v), providers, idPrefix: 'bm-fallback-' + r._k, required: true }))),
+        h('button', { type: 'button', className: 'bm-link bm-add-fb', onClick: addFallback }, fallbacks.length ? '+ Add another fallback model' : '+ Add fallback model')),
       err ? h('div', { className: 'bm-banner bm-banner--error' }, err) : null,
       h('button', { type: 'submit', hidden: true })))
   }
@@ -822,8 +865,8 @@ function createBotModelApp(env) {
       const unassigned = state.bots.filter(b => !b.rule_id && byName[b.name])
       const warnings = state.rules.filter(r => {
         const a = state.health[r.primary_key]
-        const b = state.health[r.fallback_key]
-        return (a && (a.status === 'error' || a.status === 'warning')) || (b && (b.status === 'error' || b.status === 'warning'))
+        const fbBad = fallbackKeysOf(r).some(k => state.health[k] && (state.health[k].status === 'error' || state.health[k].status === 'warning'))
+        return (a && (a.status === 'error' || a.status === 'warning')) || fbBad
       }).length
       return { byName, unassigned, warnings }
     }, [state, filter])
@@ -850,18 +893,13 @@ function createBotModelApp(env) {
               ? h('span', null, 'Release to create \u201C' + nextRuleName(state.rules) + '\u201D')
               : h('span', null, state.rules.length ? 'New rule' : 'Create your first rule'),
             h('span', { className: 'bm-muted' }, createOver
-              ? 'It copies this bot\u2019s current default and fallback model'
+              ? 'It copies this bot\u2019s current default and fallback models'
               : 'Or drop a bot here to copy its models'))))
     }
 
     return h('div', Object.assign({ className: cx('bm-root', createOver && 'bm-root--create'), ref: rootRef, style: scheme ? { colorScheme: scheme } : undefined }, pageDrop),
       h('header', { className: 'bm-head' },
-        h('div', { className: 'bm-head-text' },
-          h('h1', null, 'Configure your agent teams'),
-          h('p', { className: 'bm-muted' }, 'Define model rules once, then drag bots onto a rule. Its default and fallback model are written to each bot\u2019s config.'),
-          h('p', { className: 'bm-muted bm-head-tip' },
-            h('strong', null, 'Tip: '), 'drag a bot onto empty space to create a rule that matches its current model config. New rules are named ',
-            h('em', null, 'New rule 0'), ', ', h('em', null, 'New rule 1'), ', and so on.')),
+        h('div', { className: 'bm-head-text' }, h('h1', null, 'Configure your agent teams')),
         h('div', { className: 'bm-head-actions' },
           view && view.warnings ? h('span', { className: 'bm-warn', title: 'Some rules use a model that is outdated or not usable' },
             h('span', { className: 'bm-warn-icon' }, '\u26A0'), h('span', { className: 'bm-warn-text' }, view.warnings + (view.warnings === 1 ? ' rule needs' : ' rules need') + ' attention')) : null,
@@ -871,7 +909,11 @@ function createBotModelApp(env) {
             onClick: () => { if (!refreshing) load(true, true) },
             title: refreshing ? 'Checking models\u2026' : 'Reload bots and re-check models'
           }, h('span', { className: cx('bm-refresh-icon', refreshing && 'bm-refresh-icon--spin'), 'aria-hidden': 'true' }, '\u21BB'), 'Refresh'),
-          h(Btn, { variant: 'primary', icon: '+', onClick: () => setEditor({ rule: null }) }, 'New rule'))),
+          h(Btn, { variant: 'primary', icon: '+', onClick: () => setEditor({ rule: null }) }, 'New rule')),
+        // Full-width row under the title + actions, so the description runs across the page.
+        h('p', { className: 'bm-muted bm-desc' },
+          'Define model rules once, then drag bots onto a rule: its default and fallback models are written to each bot\u2019s config. ',
+          h('strong', { className: 'bm-tip' }, 'Tip:'), ' drag a bot onto empty space to create a rule that matches its current model config.')),
       state && loadError ? h('div', { className: 'bm-banner bm-banner--error' }, 'Refresh failed: ' + loadError) : null,
       state && env.version && state.backend_version !== env.version
         ? h('div', { className: 'bm-banner bm-banner--warn' },
@@ -939,9 +981,12 @@ const BOT_MODEL_CSS = `
 .bm-muted { color: var(--bm-muted); }
 .bm-ok { color: var(--bm-ok-c); }
 .bm-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-.bm-head { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: flex-end; justify-content: space-between; margin-bottom: 18px; }
-.bm-head h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
-.bm-head p { margin: 0; max-width: 640px; }
+.bm-head { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+.bm-head h1 { font-size: 20px; font-weight: 600; margin: 0; }
+.bm-head p { margin: 0; }
+.bm-head-text { flex: 0 1 auto; min-width: 0; }
+.bm-desc { flex: 1 0 100%; }
+.bm-tip { color: var(--bm-fg); font-weight: 600; }
 .bm-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .bm-input.bm-search { width: 200px; }
 .bm-body { display: grid; grid-template-columns: minmax(220px, 280px) 1fr; gap: 16px; align-items: start; }
@@ -958,12 +1003,12 @@ const BOT_MODEL_CSS = `
 .bm-hint { margin: 0 0 10px; color: var(--bm-muted); font-size: 12px; }
 .bm-model { padding: 6px 0; border-top: 1px solid var(--bm-border); }
 .bm-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.bm-model-label { width: 58px; flex-shrink: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--bm-muted); }
+.bm-model-label { width: 74px; flex-shrink: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--bm-muted); }
 .bm-model-value { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
 .bm-model-name { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); font-size: 12px; }
 .bm-model-none { color: var(--bm-muted); font-style: italic; flex: 1; }
 .bm-provider { font-size: 11px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--bm-border); color: var(--bm-muted); white-space: nowrap; }
-.bm-issue { margin: 4px 0 0 66px; font-size: 12px; color: var(--bm-warn-c); line-height: 1.35; }
+.bm-issue { margin: 4px 0 0 82px; font-size: 12px; color: var(--bm-warn-c); line-height: 1.35; }
 .bm-issue--error { color: var(--bm-err-c); }
 .bm-check .bm-issue { margin-left: 0; }
 .bm-warn { display: inline-flex; align-items: center; gap: 4px; color: var(--bm-warn-c); font-size: 12px; font-weight: 600; white-space: nowrap; cursor: help; flex-shrink: 0; }
@@ -990,8 +1035,13 @@ const BOT_MODEL_CSS = `
 .bm-card--new:hover, .bm-card--drop { border-color: var(--bm-accent); background: var(--bm-hover); }
 .bm-card--drop { border-style: solid; box-shadow: 0 0 0 2px color-mix(in srgb, var(--bm-accent) 35%, transparent); }
 .bm-root--create { outline: 2px dashed color-mix(in srgb, var(--bm-accent) 45%, transparent); outline-offset: -6px; border-radius: 12px; }
-.bm-head-tip { margin-top: 4px !important; font-size: 12px; }
-.bm-head-tip strong { color: var(--bm-fg); font-weight: 600; }
+.bm-fb { border-top: 1px solid var(--bm-border); padding-top: 8px; margin-top: 4px; }
+.bm-fb-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.bm-fb-title { font-size: 12px; font-weight: 600; }
+.bm-fb-tools { display: flex; gap: 2px; }
+.bm-icon-btn { height: 24px; min-width: 24px; padding: 0 6px; justify-content: center; }
+.bm-fb-help { margin: 0 0 6px; font-size: 12px; }
+.bm-add-fb { margin-top: 6px; }
 .bm-plus { font-size: 22px; line-height: 1; color: var(--bm-accent); }
 .bm-btn { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--bm-border); background: transparent; color: var(--bm-fg); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
 .bm-btn:hover:not(:disabled) { background: var(--bm-hover); }

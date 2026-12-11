@@ -4,13 +4,13 @@ A Hermes Agent plugin for managing **which model each bot uses** without editing
 
 > **New: drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
 > *Unassigned* column and the rule cards, and bot-model creates a rule that matches the bot's
-> current model config (its default and fallback model) and puts the bot on it. These rules are
+> current model config (its default model and whole fallback chain) and puts the bot on it. These rules are
 > named **New rule 0**, **New rule 1**, and so on; rename them any time with *Edit*. The bot's
 > config is not rewritten, because the rule was copied from it.
 >
 > ![drag a bot onto empty space](docs/preview-drag.png)
 
-Create a **rule** (a default model plus an optional fallback model), then **drag bots** from the
+Create a **rule** (a default model plus any number of fallback models, tried in order), then **drag bots** from the
 *Unassigned* column onto the rule. The plugin writes the rule's models into every member bot's
 config. Change the rule later and every bot that follows it is updated at once.
 
@@ -22,7 +22,8 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 ## Features
 
-- **Rules**: a name, a default model (`provider` + `model`) and an optional fallback model. Custom
+- **Rules**: a name, a default model (`provider` + `model`) and an ordered chain of fallback
+  models of any length (none by default). When a model fails, Hermes tries the next one. Custom
   endpoints can set a base URL.
 - **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules
   start on your main one), then other providers by popularity. The model list shows that provider's
@@ -96,10 +97,15 @@ model:
   default: claude-opus-5-5     # rule default model
   provider: anthropic          # rule default provider
   # base_url / api_mode / inline keys from a different provider are removed, as `hermes model` does
-fallback_model:                # replaced by the rule's fallback; removed if the rule has none
-  provider: openai-codex
-  model: gpt-6.2-sol
+fallback_model:                # the rule's chain, in order; removed if the rule has none
+  - provider: openai-codex     # tried first when the default model fails
+    model: gpt-6.2-sol
+  - provider: anthropic        # then this one, and so on
+    model: claude-sonnet-5-5
 ```
+
+A rule with exactly one fallback writes the classic single-entry form
+(`fallback_model: {provider, model}`).
 
 - If the provider stays the same, the bot keeps its endpoint settings (`base_url`, `key_env`, …).
 - If the provider changes, settings tied to the old endpoint (`base_url`, `api_mode`, `api_key`,
@@ -113,7 +119,7 @@ The backend is mounted at `/api/plugins/bot-model/`:
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
-| POST | `/rules` | create `{name, primary:{provider,model,base_url?}, fallback?}` |
+| POST | `/rules` | create `{name, primary:{provider,model,base_url?}, fallbacks:[route, ...]}` |
 | PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
 | DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |
 | POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |

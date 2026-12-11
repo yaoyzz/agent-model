@@ -6,7 +6,8 @@ injected by ``plugin_api.py`` so this module can be unit-tested without a Hermes
 Vocabulary
 ----------
 route   ``{"provider": str, "model": str, "base_url"?: str}``: one model on one provider.
-rule    a named pair of routes (``primary`` + optional ``fallback``) plus the bots that follow it.
+rule    a named ``primary`` route + an ordered ``fallbacks`` chain (any length, may be empty) plus
+        the bots that follow it. Hermes walks the chain in order at run time.
 bot     a Hermes profile; its ``config.yaml`` carries ``model:`` and ``fallback_model:``.
 """
 
@@ -116,8 +117,8 @@ def next_rule_name(data: dict, prefix: str = NEW_RULE_PREFIX) -> str:
     return f"{prefix} {n}"
 
 
-def routes_from_config(raw_cfg: Any) -> tuple[Optional[dict], Optional[dict]]:
-    """``(primary, fallback)`` routes of a bot's config, for building a rule from it.
+def routes_from_config(raw_cfg: Any) -> tuple[dict, list[dict]]:
+    """``(primary, fallbacks)`` of a bot's config, for building a rule from it.
 
     Raises ``ValueError`` when the bot has no usable primary model (nothing set, or no provider).
     """
@@ -127,7 +128,46 @@ def routes_from_config(raw_cfg: Any) -> tuple[Optional[dict], Optional[dict]]:
         raise ValueError("this bot has no model configured, so there is nothing to copy into a rule")
     if not primary.get("provider"):
         raise ValueError("this bot's model has no provider set; set one (hermes model) or create the rule by hand")
-    return primary, route_from_fallback(cfg.get("fallback_model"))
+    return primary, routes_from_fallback(cfg.get("fallback_model"))
+
+
+def _fallback_entry(fb: Any) -> Optional[dict]:
+    if not isinstance(fb, dict) or not (fb.get("model") or fb.get("provider")):
+        return None
+    route = {"provider": str(fb.get("provider") or "").strip(), "model": str(fb.get("model") or "").strip()}
+    if fb.get("base_url"):
+        route["base_url"] = str(fb["base_url"]).strip().rstrip("/")
+    return route
+
+
+def routes_from_fallback(fb: Any) -> list[dict]:
+    """Every entry of ``fallback_model`` (a single dict or a chain list), in order."""
+    entries = fb if isinstance(fb, list) else [fb]
+    return [r for r in (_fallback_entry(e) for e in entries) if r]
+
+
+def rule_fallbacks(rule: Optional[dict]) -> list[dict]:
+    """A rule's fallback chain; reads the 0.1-0.4 single ``fallback`` field too."""
+    if not rule:
+        return []
+    chain = rule.get("fallbacks")
+    if isinstance(chain, list):
+        return [r for r in chain if isinstance(r, dict)]
+    return [rule["fallback"]] if isinstance(rule.get("fallback"), dict) else []
+
+
+def clean_routes(raw: Any, field: str = "fallback") -> list[dict]:
+    """Validate a fallback chain. ``None``/``[]`` -> ``[]``; a single dict is a chain of one;
+    entries left completely blank are dropped."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    out = []
+    for i, item in enumerate(items, 1):
+        route = clean_route(item, f"{field} {i}", required=False)
+        if route:
+            out.append(route)
+    return out
 
 
 def route_from_fallback(fb: Any) -> Optional[dict]:
@@ -189,20 +229,29 @@ def apply_primary(model_cfg: Any, route: dict) -> dict:
     return cfg
 
 
-def fallback_block(route: Optional[dict]) -> Optional[dict]:
-    if not route:
-        return None
+def _fallback_dict(route: dict) -> dict:
     block = {"provider": route["provider"], "model": route["model"]}
     if route.get("base_url"):
         block["base_url"] = route["base_url"]
     return block
 
 
+def fallback_block(routes: Any) -> Any:
+    """``fallback_model`` value for a chain: ``None`` (empty), a dict (one entry, the classic
+    form), or a list of dicts (Hermes tries them in order when the previous one fails)."""
+    if isinstance(routes, dict):
+        routes = [routes]
+    chain = [_fallback_dict(r) for r in routes or [] if r]
+    if not chain:
+        return None
+    return chain[0] if len(chain) == 1 else chain
+
+
 def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
     """Return a copy of a bot's raw config with the rule's routes applied."""
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
     cfg["model"] = apply_primary(cfg.get("model"), rule["primary"])
-    fb = fallback_block(rule.get("fallback"))
+    fb = fallback_block(rule_fallbacks(rule))
     if fb:
         cfg["fallback_model"] = fb
     else:
@@ -213,15 +262,9 @@ def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
 def config_matches_rule(raw_cfg: Any, rule: dict) -> bool:
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     primary_ok = _same_route(route_from_model_block(cfg.get("model")), rule.get("primary"))
-    current_fb = route_from_fallback(cfg.get("fallback_model"))
-    want_fb = rule.get("fallback")
-    if want_fb:
-        fb_ok = _same_route(current_fb, want_fb)
-        # A chain whose head matches is still more than the rule asked for.
-        if fb_ok and isinstance(cfg.get("fallback_model"), list) and len(cfg["fallback_model"]) > 1:
-            fb_ok = False
-    else:
-        fb_ok = cfg.get("fallback_model") in (None, {}, [])
+    have = routes_from_fallback(cfg.get("fallback_model"))
+    want = rule_fallbacks(rule)
+    fb_ok = len(have) == len(want) and all(_same_route(a, b) for a, b in zip(have, want))
     return primary_ok and fb_ok
 
 
@@ -273,6 +316,8 @@ class RuleStore:
         for r in rules:
             r.setdefault("bots", [])
             r["bots"] = [b for b in r["bots"] if isinstance(b, str)]
+            r["fallbacks"] = rule_fallbacks(r)  # migrate the old single ``fallback`` field
+            r.pop("fallback", None)
         return {"version": SCHEMA_VERSION, "rules": rules}
 
     def save(self, data: dict) -> None:
@@ -304,7 +349,7 @@ class RuleStore:
             raise ValueError(f"name must be 1-{MAX_NAME} printable characters")
         return name
 
-    def create(self, data: dict, name: Any, primary: Any, fallback: Any) -> dict:
+    def create(self, data: dict, name: Any, primary: Any, fallbacks: Any) -> dict:
         name = self.clean_name(name)
         if any(r["name"].lower() == name.lower() for r in data["rules"]):
             raise ValueError(f"a rule named '{name}' already exists")
@@ -312,7 +357,7 @@ class RuleStore:
             "id": "r_" + secrets.token_hex(5),
             "name": name,
             "primary": clean_route(primary, "default", required=True),
-            "fallback": clean_route(fallback, "fallback", required=False),
+            "fallbacks": clean_routes(fallbacks),
             "bots": [],
             "created_at": _now(),
             "updated_at": _now(),
@@ -329,8 +374,9 @@ class RuleStore:
             rule["name"] = name
         if "primary" in patch:
             rule["primary"] = clean_route(patch["primary"], "default", required=True)
-        if "fallback" in patch:
-            rule["fallback"] = clean_route(patch["fallback"], "fallback", required=False)
+        if "fallbacks" in patch:
+            rule["fallbacks"] = clean_routes(patch["fallbacks"])
+            rule.pop("fallback", None)
         rule["updated_at"] = _now()
         return rule
 
@@ -497,10 +543,11 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         members = [b for b in rule["bots"] if b in names]
         for b in members:
             assigned.setdefault(b, rule)
+        chain = rule_fallbacks(rule)
         rules_out.append({
             "id": rule["id"], "name": rule["name"], "primary": rule["primary"],
-            "fallback": rule.get("fallback"), "bots": members,
-            "primary_key": assess(rule["primary"]), "fallback_key": assess(rule.get("fallback")),
+            "fallbacks": chain, "bots": members,
+            "primary_key": assess(rule["primary"]), "fallback_keys": [assess(r) for r in chain],
             "updated_at": rule.get("updated_at"),
         })
 
@@ -513,12 +560,12 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
             cfg, err = {}, str(exc)
         cfg = cfg if isinstance(cfg, dict) else {}
         primary = route_from_model_block(cfg.get("model"))
-        fallback = route_from_fallback(cfg.get("fallback_model"))
+        chain = routes_from_fallback(cfg.get("fallback_model"))
         rule = assigned.get(b["name"])
         bots_out.append({
             **{k: v for k, v in b.items() if k != "path"},
-            "primary": primary, "fallback": fallback,
-            "primary_key": assess(primary), "fallback_key": assess(fallback),
+            "primary": primary, "fallbacks": chain,
+            "primary_key": assess(primary), "fallback_keys": [assess(r) for r in chain],
             "rule_id": rule["id"] if rule else None,
             "in_sync": config_matches_rule(cfg, rule) if rule else None,
             "config_error": err,
@@ -575,6 +622,32 @@ def order_providers(rows: list[dict], default_provider: str = "") -> list[dict]:
         r["default"] = str(row["id"]).lower() == default_provider
         out.append(r)
     return out
+
+
+# Providers whose sign-in Hermes reports only as "configured" (no account/login concept).
+_CONFIGURED_MEANS_SIGNED_IN = frozenset({"custom", "openrouter", "azure-foundry", "bedrock", "vertex"})
+
+
+def is_signed_in(provider: str, status: Optional[dict], hermes_says: bool) -> bool:
+    """Whether the user has actually signed in to *provider*.
+
+    Hermes' picker counts ``logged_in OR configured``. For OAuth/account providers "configured"
+    only means the provider is installed or enabled (e.g. ``google-ai-ultra`` with zero accounts and
+    the hint "Run `hermes auth add ...` to sign in") - not that an account exists. API-key providers
+    report ``logged_in`` mirroring ``configured``, so ``logged_in`` is the signal for everyone else.
+    """
+    if not hermes_says:
+        return False
+    pid = str(provider or "").lower()
+    if pid.startswith("custom") or status is None:
+        return hermes_says
+    if status.get("logged_in"):
+        return True
+    if "accounts" in status and not status.get("accounts"):
+        return False
+    if pid in _CONFIGURED_MEANS_SIGNED_IN:
+        return bool(status.get("configured")) or hermes_says
+    return False
 
 
 def pick_default_provider(rows: list[dict], preferred: str = "") -> str:

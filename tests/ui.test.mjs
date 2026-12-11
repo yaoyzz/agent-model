@@ -40,21 +40,21 @@ const RETIRED = { status: 'error', issues: [{ level: 'error', code: 'retired', m
 function makeBackend() {
   const calls = []
   const bots = [
-    { name: 'default', display_name: '', is_default: true, primary: SOL, fallback: null },
-    { name: 'alpha', display_name: 'Alpha Bot', is_default: false, primary: OPUS, fallback: OLD },
-    { name: 'beta', display_name: '', is_default: false, primary: OLD, fallback: null }
+    { name: 'default', display_name: '', is_default: true, primary: SOL, fallbacks: [] },
+    { name: 'alpha', display_name: 'Alpha Bot', is_default: false, primary: OPUS, fallbacks: [OLD] },
+    { name: 'beta', display_name: '', is_default: false, primary: OLD, fallbacks: [] }
   ]
-  let rules = [{ id: 'r1', name: 'Smart', primary: OPUS, fallback: OLD, bots: ['alpha'] }]
+  let rules = [{ id: 'r1', name: 'Smart', primary: OPUS, fallbacks: [OLD], bots: ['alpha'] }]
   const health = {
     [key(OPUS)]: { status: 'ok', issues: [], checked: ['catalog'] },
     [key(SOL)]: { status: 'ok', issues: [], checked: ['catalog'] },
     [key(OLD)]: RETIRED
   }
   const state = () => ({
-    rules: rules.map(r => ({ ...r, primary_key: key(r.primary), fallback_key: key(r.fallback) })),
+    rules: rules.map(r => ({ ...r, primary_key: key(r.primary), fallback_keys: r.fallbacks.map(key) })),
     bots: bots.map(b => {
       const rule = rules.find(r => r.bots.includes(b.name))
-      return { ...b, primary_key: key(b.primary), fallback_key: key(b.fallback), rule_id: rule ? rule.id : null, in_sync: rule ? true : null, config_error: '' }
+      return { ...b, primary_key: key(b.primary), fallback_keys: b.fallbacks.map(key), rule_id: rule ? rule.id : null, in_sync: rule ? true : null, config_error: '' }
     }),
     health,
     catalog_pending: false,
@@ -68,7 +68,7 @@ function makeBackend() {
     if (path === '/assign') {
       rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
       const rule = rules.find(r => r.id === body.rule_id)
-      if (rule) { const b = bots.find(x => x.name === body.bot); b.primary = rule.primary; b.fallback = rule.fallback }
+      if (rule) { const b = bots.find(x => x.name === body.bot); b.primary = rule.primary; b.fallbacks = rule.fallbacks }
       return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
     }
     if (path === '/rules/from-bot') {
@@ -76,12 +76,12 @@ function makeBackend() {
       const taken = new Set(rules.map(r => r.name.toLowerCase()))
       let n = 0
       while (taken.has('new rule ' + n)) n++
-      const rule = { id: 'r' + (rules.length + 1), name: 'New rule ' + n, primary: b.primary, fallback: b.fallback, bots: [b.name] }
+      const rule = { id: 'r' + (rules.length + 1), name: 'New rule ' + n, primary: b.primary, fallbacks: b.fallbacks, bots: [b.name] }
       rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([rule])
       return { state: state(), applied: [], rule_id: rule.id, rule_name: rule.name }
     }
     if (path === '/rules' && method === 'POST') {
-      rules.push({ id: 'r' + (rules.length + 1), name: body.name, primary: body.primary, fallback: body.fallback, bots: [] })
+      rules.push({ id: 'r' + (rules.length + 1), name: body.name, primary: body.primary, fallbacks: body.fallbacks, bots: [] })
       return { state: state(), applied: [] }
     }
     if (path.startsWith('/catalog')) {
@@ -216,7 +216,8 @@ async function exercise(Page, backend) {
 
   // Provider defaults to the signed-in default provider.
   await waitFor(() => inputs[1].value === 'openai-codex', 'default provider')
-  assert.equal(inputs[3].value, 'openai-codex', 'fallback also starts on the default provider')
+  assert.equal(inputs.length, 3, 'a new rule has NO fallback by default (name + provider + model only)')
+  assert.match(modal.textContent, /None\. Bots on this rule will have no fallback/)
 
   // Provider dropdown: signed-in first, with ALL options even though one is already selected.
   const listItems = () => [...document.querySelectorAll('.bm-combo-list .bm-combo-opt')].map(o => o.querySelector('.bm-combo-main').textContent)
@@ -248,12 +249,30 @@ async function exercise(Page, backend) {
   await act(async () => { fire(toggle(1), 'mousedown') })
   assert.equal(listItems().length, 3)
   await act(async () => { inputs[2].blur() })
+
+  // Unlimited fallback chain: add three, reorder, remove one.
+  const addBtn = () => [...modal.querySelectorAll('button')].find(b => /Add (another )?fallback model/.test(b.textContent))
+  for (let i = 0; i < 3; i++) await act(async () => { addBtn().click() })
+  const fbBlocks = () => [...modal.querySelectorAll('.bm-fb')]
+  assert.deepEqual(fbBlocks().map(b => b.querySelector('.bm-fb-title').textContent), ['Fallback 1', 'Fallback 2', 'Fallback 3'])
+  const fbInputs = i => fbBlocks()[i].querySelectorAll('input.bm-input')
+  assert.equal(fbInputs(0)[0].value, 'openai-codex', 'added fallbacks start on the default provider')
+  await act(async () => {
+    setValue(fbInputs(0)[1], 'gpt-6-luna')
+    setValue(fbInputs(1)[0], 'anthropic'); setValue(fbInputs(1)[1], 'claude-opus-5-5')
+    setValue(fbInputs(2)[1], 'gpt-6.2-sol')
+  })
+  await act(async () => { fbBlocks()[1].querySelector('[aria-label="Move fallback 2 up"]').click() })
+  assert.deepEqual(fbBlocks().map(b => b.querySelectorAll('input.bm-input')[1].value), ['claude-opus-5-5', 'gpt-6-luna', 'gpt-6.2-sol'])
+  await act(async () => { fbBlocks()[1].querySelector('[aria-label="Remove fallback 2"]').click() })
+  assert.deepEqual(fbBlocks().map(b => b.querySelectorAll('input.bm-input')[1].value), ['claude-opus-5-5', 'gpt-6.2-sol'])
+  await act(async () => { setValue(fbInputs(1)[1], '') })   // half-filled entry blocks saving
+  assert.equal([...modal.querySelectorAll('button')].find(b => b.textContent === 'Create rule').disabled, true)
+  await act(async () => { setValue(fbInputs(1)[1], 'gpt-6.2-sol') })
   await act(async () => {
     setValue(inputs[0], 'Legacy')
     setValue(inputs[1], 'openai-codex')
     setValue(inputs[2], 'gpt-5.4')
-    setValue(inputs[3], 'anthropic')
-    setValue(inputs[4], 'claude-opus-5-5')
   })
   await waitFor(() => modal.querySelector('.bm-check .bm-warn--error'), 'editor warning', 4000)
   const create = [...modal.querySelectorAll('button')].find(b => b.textContent === 'Create rule')
@@ -261,12 +280,16 @@ async function exercise(Page, backend) {
   await act(async () => { create.click() })
   await waitFor(() => card(container, 'Legacy'), 'new rule card')
   const post = backend.calls.find(c => c.path === '/rules' && c.method === 'POST')
-  assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallback: OPUS })
+  assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallbacks: [OPUS, SOL] })
+  assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-model-label')].map(l => l.textContent), ['Default', 'Fallback 1', 'Fallback 2'])
   assert.ok(card(container, 'Legacy').querySelector('.bm-model .bm-warn--error'), 'new rule flagged')
   assert.equal(document.querySelector('.bm-modal'), null, 'editor closed')
 
   // The header describes drag-to-create.
-  assert.match(container.querySelector('.bm-head-tip').textContent, /empty space.*New rule 0.*New rule 1/)
+  const desc = container.querySelectorAll('.bm-head p')
+  assert.equal(desc.length, 1, 'description is one paragraph (no extra line)')
+  assert.match(desc[0].textContent, /Tip: drag a bot onto empty space to create a rule that matches its current model config\.$/)
+  assert.doesNotMatch(desc[0].textContent, /New rule 0/)
 
   // Hovering a rule card or Unassigned is NOT "empty space".
   const un = () => container.querySelector('section[aria-label="Unassigned bots"]')

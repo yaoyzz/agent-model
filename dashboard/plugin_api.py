@@ -6,7 +6,7 @@ bots ARE profiles). Assigning a bot to a rule rewrites that profile's ``config.y
 
 Routes
   GET    /state                 rules, bots, model health (``?wait=1`` waits for provider catalogs)
-  POST   /rules                 create a rule            {name, primary, fallback}
+  POST   /rules                 create a rule            {name, primary, fallbacks: [route, ...]}
   PATCH  /rules/{id}            edit a rule (re-applied to its bots)
   DELETE /rules/{id}            delete a rule (its bots become unassigned, configs untouched)
   POST   /rules/{id}/apply      re-apply a rule to all its bots (fixes drift)
@@ -275,6 +275,15 @@ def _warm_catalogs(providers: set[str], timeout: float) -> None:
 _providers_cache: tuple[float, list[dict]] = (0.0, [])
 
 
+def _auth_status(provider: str) -> Optional[dict]:
+    try:
+        from hermes_cli.auth import get_auth_status
+        status = get_auth_status(provider)
+    except Exception:
+        return None
+    return status if isinstance(status, dict) else None
+
+
 def _providers() -> list[dict]:
     global _providers_cache
     if time.time() - _providers_cache[0] < PROVIDERS_TTL and _providers_cache[1]:
@@ -287,9 +296,12 @@ def _providers() -> list[dict]:
             if p["id"] in seen:
                 continue
             seen.add(p["id"])
+            authenticated = bool(p.get("authenticated"))
+            if authenticated:
+                authenticated = core.is_signed_in(p["id"], _auth_status(p["id"]), authenticated)
             rows.append({"id": p["id"], "label": p.get("label") or p["id"],
                          "aliases": list(p.get("aliases") or []),
-                         "authenticated": bool(p.get("authenticated"))})
+                         "authenticated": authenticated})
     except Exception as exc:
         log.debug("bot-model: provider list failed: %s", exc)
     _providers_cache = (time.time(), rows)
@@ -338,7 +350,7 @@ def _health(route: Optional[dict], *, with_catalog: bool = True) -> dict:
 def _routes_of(data: dict, bots: list[dict]) -> set[str]:
     providers = set()
     for r in data["rules"]:
-        for route in (r.get("primary"), r.get("fallback")):
+        for route in [r.get("primary")] + core.rule_fallbacks(r):
             if route:
                 providers.add(route["provider"])
     for b in bots:
@@ -346,8 +358,7 @@ def _routes_of(data: dict, bots: list[dict]) -> set[str]:
             cfg = _read_cfg(b)
         except Exception:
             continue
-        for route in (core.route_from_model_block(cfg.get("model")),
-                      core.route_from_fallback(cfg.get("fallback_model"))):
+        for route in [core.route_from_model_block(cfg.get("model"))] + core.routes_from_fallback(cfg.get("fallback_model")):
             if route and route.get("provider"):
                 providers.add(route["provider"])
     return providers
@@ -414,13 +425,20 @@ def get_state(wait: bool = Query(False, description="Wait for provider catalogs 
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+def _fallbacks_of(body: dict) -> Any:
+    """``fallbacks`` (a list, the current shape) or the 0.1-0.4 single ``fallback`` route."""
+    if "fallbacks" in body:
+        return body.get("fallbacks")
+    return body.get("fallback")
+
+
 @router.post("/rules")
 def create_rule(body: dict = Body(...)):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
         try:
-            store.create(data, body.get("name"), body.get("primary"), body.get("fallback"))
+            store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body))
         except ValueError as exc:
             _bad_request(exc)
         store.save(data)
@@ -429,25 +447,21 @@ def create_rule(body: dict = Body(...)):
 
 @router.post("/rules/from-bot")
 def create_rule_from_bot(body: dict = Body(...)):
-    """Create "New rule N" from a bot's current model + fallback and put the bot on it.
-
-    The bot's config is NOT rewritten: the rule was copied from it. If the config holds more than a
-    rule can express (e.g. a multi-entry fallback chain) the bot shows as out of sync instead of
-    silently losing those entries.
-    """
+    """Create "New rule N" from a bot's current model + whole fallback chain and put the bot on it.
+    The bot's config is NOT rewritten: the rule was copied from it."""
     bot = str(body.get("bot") or "").strip()
     bots = _bots_by_name()
     if bot not in bots:
         raise HTTPException(status_code=404, detail=f"unknown bot: {bot or '(empty)'}")
     try:
-        primary, fallback = core.routes_from_config(_read_cfg(bots[bot]))
+        primary, fallbacks = core.routes_from_config(_read_cfg(bots[bot]))
     except ValueError as exc:
         _bad_request(exc)
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
         try:
-            rule = store.create(data, core.next_rule_name(data), primary, fallback)
+            rule = store.create(data, core.next_rule_name(data), primary, fallbacks)
         except ValueError as exc:
             _bad_request(exc)
         store.assign(data, bot, rule["id"])
@@ -463,7 +477,9 @@ def update_rule(rule_id: str, body: dict = Body(...)):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
-        patch = {k: body[k] for k in ("name", "primary", "fallback") if k in body}
+        patch = {k: body[k] for k in ("name", "primary") if k in body}
+        if "fallbacks" in body or "fallback" in body:
+            patch["fallbacks"] = _fallbacks_of(body)
         try:
             rule = store.update(data, rule_id, patch)
         except KeyError:
@@ -472,7 +488,7 @@ def update_rule(rule_id: str, body: dict = Body(...)):
             _bad_request(exc)
         store.save(data)
         applied = []
-        if ("primary" in patch or "fallback" in patch) and rule["bots"]:
+        if ("primary" in patch or "fallbacks" in patch) and rule["bots"]:
             applied = _apply_rule(rule, list(rule["bots"]), _bots_by_name(), f"rule {rule['name']} edited")
         return _mutation_response(data, applied)
 
