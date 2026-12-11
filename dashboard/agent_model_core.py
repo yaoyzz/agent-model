@@ -1,4 +1,4 @@
-"""bot-model core: rule storage, config rewriting and model health.
+"""agent-model core: rule storage, config rewriting and model health.
 
 Pure stdlib on purpose. Everything Hermes-specific (profile discovery, config I/O, catalogs) is
 injected by ``plugin_api.py`` so this module can be unit-tested without a Hermes install.

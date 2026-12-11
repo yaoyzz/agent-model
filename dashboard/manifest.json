@@ -1,11 +1,11 @@
 {
-  "name": "bot-model",
-  "label": "Bot Models",
-  "description": "Model rules (default + fallback) assigned to bots by drag and drop",
+  "name": "agent-model",
+  "label": "Agent Model",
+  "description": "Model rules (default + fallback chain) assigned to agents by drag and drop",
   "icon": "Bot",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "tab": {
-    "path": "/bot-model",
+    "path": "/agent-model",
     "position": "after:skills"
   },
   "entry": "dist/index.js",

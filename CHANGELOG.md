@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0
+
+- **Renamed to Agent Model** (plugin id `agent-model`; repo `yaoyzz/agent-model`). The page, the
+  sidebar entry and the dashboard tab are called "Agent Model". The API moved to
+  `/api/plugins/agent-model/`.
+- On first start, rules and backups are copied from `plugin-data/bot-model/` to
+  `plugin-data/agent-model/`. Remove the old plugin with `hermes plugins remove bot-model`.
+
+(Entries below were released under the old name `bot-model`.)
+
 ## 0.5.0
 
 - **Unlimited fallback models.** A rule has an ordered chain of fallbacks of any length; the editor

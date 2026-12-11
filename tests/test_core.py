@@ -1,4 +1,4 @@
-"""Unit tests for dashboard/bot_model_core.py (stdlib only, no Hermes needed)."""
+"""Unit tests for dashboard/agent_model_core.py (stdlib only, no Hermes needed)."""
 
 import importlib.util
 import json
@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("bot_model_core", ROOT / "dashboard" / "bot_model_core.py")
+spec = importlib.util.spec_from_file_location("agent_model_core", ROOT / "dashboard" / "agent_model_core.py")
 assert spec is not None and spec.loader is not None
 core = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(core)

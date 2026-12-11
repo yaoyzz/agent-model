@@ -1,9 +1,11 @@
-# bot-model
+# Agent Model
+
+*(`agent-model`, formerly `bot-model`)*
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
 > **New: drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
-> *Unassigned* column and the rule cards, and bot-model creates a rule that matches the bot's
+> *Unassigned* column and the rule cards, and agent-model creates a rule that matches the bot's
 > current model config (its default model and whole fallback chain) and puts the bot on it. These rules are
 > named **New rule 0**, **New rule 1**, and so on; rename them any time with *Edit*. The bot's
 > config is not rewritten, because the rule was copied from it.
@@ -46,14 +48,14 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 - **Drift detection**: if a bot's model is changed somewhere else (`hermes model`, the Bots
   editor), its card shows ↻. **Apply** on the rule sets it back.
 - **Safe by default**: before a bot's model blocks are changed, the old ones are added to
-  `plugin-data/bot-model/backups/<bot>.jsonl`. When a bot is moved back to *Unassigned* or a rule
+  `plugin-data/agent-model/backups/<bot>.jsonl`. When a bot is moved back to *Unassigned* or a rule
   is deleted, its config stays as it is.
-- **Two surfaces, one UI**: a *Bot models* page in **Hermes Desktop** (sidebar entry and ⌘K
-  palette command "Open bot models") and a **Bot Models** tab in the web dashboard
+- **Two surfaces, one UI**: an *Agent Model* page in **Hermes Desktop** (sidebar entry and ⌘K
+  palette command "Open Agent Model") and an **Agent Model** tab in the web dashboard
   (`hermes dashboard`).
 
 Bots are Hermes profiles (`default` plus every `hermes profile`). Rules are stored once for the
-whole install in `<hermes home>/plugin-data/bot-model/rules.json`, so every profile sees the
+whole install in `<hermes home>/plugin-data/agent-model/rules.json`, so every profile sees the
 same rules.
 
 ## Install
@@ -61,32 +63,35 @@ same rules.
 Requires Hermes Agent **1.0.0 or newer**.
 
 ```bash
-# from GitHub (after you push this repo)
-hermes plugins install <owner>/<repo> --enable
+hermes plugins install yaoyzz/agent-model --enable
 
-# or straight from a Git URL
-hermes plugins install https://github.com/<owner>/<repo>.git --enable
+# or straight from the Git URL
+hermes plugins install https://github.com/yaoyzz/agent-model.git --enable
 ```
+
+**Upgrading from `bot-model`:** install `agent-model`, then remove the old plugin with
+`hermes plugins remove bot-model` so only one of them manages your agents' models. On first start
+Agent Model copies your rules and backups from `plugin-data/bot-model/`, so nothing is lost.
 
 Then:
 
 1. **Restart the gateway / dashboard** so the backend (`dashboard/plugin_api.py`) is loaded. Do
    this after every update too: the backend is loaded once per process, and the page shows a
-   "Restart needed" banner while it is out of date. The backend only loads when `bot-model` is listed in `plugins.enabled`. `--enable` or
-   `hermes plugins enable bot-model` adds it there.
-2. **Hermes Desktop**: open **Capabilities → Plugins** and turn on **bot-model**. Desktop halves
-   of plugins are opt-in. Then open **Bot models** from the sidebar, or press ⌘K / Ctrl+K and
-   run "Open bot models".
-3. **Web dashboard**: the **Bot Models** tab appears after the skills tab.
+   "Restart needed" banner while it is out of date. The backend only loads when `agent-model` is listed in `plugins.enabled`. `--enable` or
+   `hermes plugins enable agent-model` adds it there.
+2. **Hermes Desktop**: open **Capabilities → Plugins** and turn on **agent-model**. Desktop halves
+   of plugins are opt-in. Then open **Agent Model** from the sidebar, or press ⌘K / Ctrl+K and
+   run "Open Agent Model".
+3. **Web dashboard**: the **Agent Model** tab appears after the skills tab.
 
 One-click link for a README or website (it opens a confirmation dialog in Hermes Desktop):
 
 ```html
-<a href="hermes://plugin/install?repo=<owner>/<repo>&enable=1">Install bot-model in Hermes</a>
+<a href="hermes://plugin/install?repo=yaoyzz/agent-model&enable=1">Install agent-model in Hermes</a>
 ```
 
-Update with `hermes plugins update bot-model`, remove with `hermes plugins remove bot-model`.
-Removing the plugin leaves `plugin-data/bot-model/` (your rules and backups) in place.
+Update with `hermes plugins update agent-model`, remove with `hermes plugins remove agent-model`.
+Removing the plugin leaves `plugin-data/agent-model/` (your rules and backups) in place.
 
 ## How a rule is applied
 
@@ -114,7 +119,7 @@ A rule with exactly one fallback writes the classic single-entry form
 
 ## API
 
-The backend is mounted at `/api/plugins/bot-model/`:
+The backend is mounted at `/api/plugins/agent-model/`:
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -132,11 +137,11 @@ The backend is mounted at `/api/plugins/bot-model/`:
 ## Development
 
 ```
-bot-model/
+agent-model/
   plugin.yaml, __init__.py      agent manifest (no tools, hooks or skills)
   dashboard/manifest.json       dashboard tab + backend declaration
   dashboard/plugin_api.py       FastAPI routes; the Hermes adapters live here
-  dashboard/bot_model_core.py   pure logic (rules, config rewrite, health); stdlib only
+  dashboard/agent_model_core.py   pure logic (rules, config rewrite, health); stdlib only
   dashboard/dist/index.js       GENERATED web-dashboard bundle
   desktop/plugin.js             GENERATED Hermes Desktop bundle
   src/ui.js                     the ONE UI source both bundles are built from

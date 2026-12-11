@@ -1,6 +1,6 @@
-"""bot-model backend, mounted at /api/plugins/bot-model/.
+"""agent-model backend, mounted at /api/plugins/agent-model/.
 
-Rules live in ``<hermes root>/plugin-data/bot-model/rules.json`` (shared by every profile, because
+Rules live in ``<hermes root>/plugin-data/agent-model/rules.json`` (shared by every profile, because
 bots ARE profiles). Assigning a bot to a rule rewrites that profile's ``config.yaml`` ``model:`` and
 ``fallback_model:`` blocks; the previous blocks are appended to ``backups/<bot>.jsonl`` first.
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -35,7 +36,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-PLUGIN_ID = "bot-model"
+PLUGIN_ID = "agent-model"
 CATALOG_TTL = 600          # seconds a provider model list is trusted
 CATALOG_WAIT = 20          # max seconds ``?wait=1`` blocks on catalogs
 PROVIDERS_TTL = 600
@@ -60,18 +61,18 @@ PLUGIN_VERSION = _read_version()
 
 def _load_core():
     # The dashboard imports this file by path, so its sibling is not on sys.path.
-    path = Path(__file__).with_name("bot_model_core.py")
+    path = Path(__file__).with_name("agent_model_core.py")
     try:
         stamp = path.stat().st_mtime_ns
     except OSError:
         stamp = 0
     # Keyed by mtime so a re-imported (updated) plugin_api never reuses a stale core.
-    name = f"hermes_plugin_bot_model_core_{stamp}"
+    name = f"hermes_plugin_agent_model_core_{stamp}"
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise ImportError("bot-model: bot_model_core.py is missing next to plugin_api.py")
+        raise ImportError("agent-model: agent_model_core.py is missing next to plugin_api.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -94,8 +95,36 @@ def _hermes_root() -> Path:
         return Path(env).expanduser() if env else Path.home() / ".hermes"
 
 
+LEGACY_PLUGIN_IDS = ("bot-model",)  # this plugin's former name(s)
+_migrate_lock = threading.Lock()
+
+
 def _data_dir() -> Path:
-    return _hermes_root() / "plugin-data" / PLUGIN_ID
+    path = _hermes_root() / "plugin-data" / PLUGIN_ID
+    _adopt_legacy_data(path)
+    return path
+
+
+def _adopt_legacy_data(path: Path) -> None:
+    """First run after the rename: copy rules + backups from ``plugin-data/bot-model``.
+
+    Copied, not moved, so a still-installed old version keeps working until it is removed. Runs
+    once: as soon as the new directory exists nothing is copied again.
+    """
+    if path.exists():
+        return
+    with _migrate_lock:
+        if path.exists():
+            return
+        for legacy in LEGACY_PLUGIN_IDS:
+            old = path.parent / legacy
+            if (old / "rules.json").is_file():
+                try:
+                    shutil.copytree(old, path)
+                    log.info("agent-model: imported rules from %s", old)
+                except OSError as exc:
+                    log.warning("agent-model: could not import rules from %s: %s", old, exc)
+                return
 
 
 def _store():
@@ -202,7 +231,7 @@ def _md_status(provider: str, model: str) -> Optional[str]:
 _catalog_lock = threading.Lock()
 _catalog_cache: dict[str, tuple[float, Optional[list[str]]]] = {}
 _catalog_inflight: dict[str, Future] = {}
-_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot-model-catalog")
+_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-model-catalog")
 
 
 def _fetch_catalog(provider: str) -> Optional[list[str]]:
@@ -213,7 +242,7 @@ def _fetch_catalog(provider: str) -> Optional[list[str]]:
     try:
         ids = provider_model_ids(provider)
     except Exception as exc:
-        log.debug("bot-model: catalog for %s failed: %s", provider, exc)
+        log.debug("agent-model: catalog for %s failed: %s", provider, exc)
         return None
     ids = [str(i) for i in ids or [] if i]
     with _catalog_lock:
@@ -233,7 +262,7 @@ def _offline_models(provider: str) -> list[str]:
         from hermes_cli.models import normalize_provider, static_catalog
         ids.extend(str(m) for m in static_catalog(normalize_provider(provider)) or [] if m)
     except Exception as exc:
-        log.debug("bot-model: static catalog for %s failed: %s", provider, exc)
+        log.debug("agent-model: static catalog for %s failed: %s", provider, exc)
     md = _md_models(provider)
     ids.extend(str(m) for m, e in md.items() if not (isinstance(e, dict) and e.get("status") == "deprecated"))
     return list(dict.fromkeys(ids))
@@ -303,7 +332,7 @@ def _providers() -> list[dict]:
                          "aliases": list(p.get("aliases") or []),
                          "authenticated": authenticated})
     except Exception as exc:
-        log.debug("bot-model: provider list failed: %s", exc)
+        log.debug("agent-model: provider list failed: %s", exc)
     _providers_cache = (time.time(), rows)
     return rows
 
@@ -396,7 +425,7 @@ def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: st
             _write_cfg(_config_path(bot), new)
             results.append({"bot": name, "changed": True, "error": ""})
         except Exception as exc:
-            log.warning("bot-model: applying rule %s to %s failed: %s", rule.get("id"), name, exc)
+            log.warning("agent-model: applying rule %s to %s failed: %s", rule.get("id"), name, exc)
             results.append({"bot": name, "changed": False, "error": str(exc)})
     return results
 

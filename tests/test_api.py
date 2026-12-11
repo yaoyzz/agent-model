@@ -34,7 +34,7 @@ def _write(path: Path, text: str) -> None:
 @unittest.skipUnless(HAVE_HERMES, "Hermes (hermes_cli) and fastapi.testclient are not importable")
 class ApiTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="bot-model-test-")
+        self.tmp = tempfile.mkdtemp(prefix="agent-model-test-")
         self.home = Path(self.tmp) / ".hermes"
         _write(self.home / "config.yaml",
                "# main config\nmodel:\n  default: gpt-6.2-sol\n  provider: openai-codex\nagent:\n  max_turns: 40\n")
@@ -47,9 +47,9 @@ class ApiTests(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.home)
         self._reset_hermes_memos()
 
-        name = "bot_model_plugin_api_under_test"
+        name = "agent_model_plugin_api_under_test"
         sys.modules.pop(name, None)
-        sys.modules.pop("hermes_plugin_bot_model_core", None)
+        sys.modules.pop("hermes_plugin_agent_model_core", None)
         spec = importlib.util.spec_from_file_location(name, ROOT / "dashboard" / "plugin_api.py")
         assert spec is not None and spec.loader is not None
         self.api = importlib.util.module_from_spec(spec)
@@ -64,7 +64,7 @@ class ApiTests(unittest.TestCase):
         self.api._providers_cache = (1e18, self.api._providers())
         self.api._md_models = lambda p: {}
         app = FastAPI()
-        app.include_router(self.api.router, prefix="/api/plugins/bot-model")
+        app.include_router(self.api.router, prefix="/api/plugins/agent-model")
         self.client = TestClient(app)
 
     def _fake_catalog(self, provider, catalogs):
@@ -90,7 +90,7 @@ class ApiTests(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def url(self, path):
-        return "/api/plugins/bot-model" + path
+        return "/api/plugins/agent-model" + path
 
     def raw(self, profile):
         from hermes_cli.config import read_user_config_raw
@@ -118,7 +118,7 @@ class ApiTests(unittest.TestCase):
         cfg = self.raw("alpha")
         self.assertEqual(cfg["model"], {"default": "claude-opus-5-5", "provider": "anthropic"})
         self.assertEqual(cfg["fallback_model"], {"provider": "openai-codex", "model": "gpt-6.2-sol"})
-        backups = self.home / "plugin-data" / "bot-model" / "backups" / "alpha.jsonl"
+        backups = self.home / "plugin-data" / "agent-model" / "backups" / "alpha.jsonl"
         self.assertIn("claude-sonnet-5-5", backups.read_text(encoding="utf-8"))
         alpha = next(b for b in res["state"]["bots"] if b["name"] == "alpha")
         self.assertTrue(alpha["in_sync"])
@@ -158,6 +158,24 @@ class ApiTests(unittest.TestCase):
         res = self.client.delete(self.url(f"/rules/{rule['id']}")).json()
         self.assertEqual(res["state"]["rules"], [])
         self.assertEqual(self.raw("default")["model"]["default"], "gpt-5.4")
+
+    def test_rules_imported_from_old_bot_model_dir(self):
+        import json
+        old = self.home / "plugin-data" / "bot-model"
+        (old / "backups").mkdir(parents=True)
+        (old / "rules.json").write_text(json.dumps({"version": 1, "rules": [
+            {"id": "r_old", "name": "Top Tier", "primary": {"provider": "anthropic", "model": "claude-opus-5-5"},
+             "fallback": {"provider": "openai-codex", "model": "gpt-6.2-sol"}, "bots": ["alpha"]}]}), encoding="utf-8")
+        (old / "backups" / "alpha.jsonl").write_text("{}\n", encoding="utf-8")
+        state = self.client.get(self.url("/state")).json()
+        self.assertEqual([(r["name"], r["bots"], r["fallbacks"]) for r in state["rules"]],
+                         [("Top Tier", ["alpha"], [{"provider": "openai-codex", "model": "gpt-6.2-sol"}])])
+        new = self.home / "plugin-data" / "agent-model"
+        self.assertTrue((new / "rules.json").is_file() and (new / "backups" / "alpha.jsonl").is_file())
+        self.assertTrue((old / "rules.json").is_file(), "old data is copied, not moved")
+        # Only once: later changes to the old dir are not re-imported.
+        (old / "rules.json").write_text(json.dumps({"rules": []}), encoding="utf-8")
+        self.assertEqual(len(self.client.get(self.url("/state")).json()["rules"]), 1)
 
     def test_fallback_chain_written_in_order(self):
         chain = [{"provider": "openai-codex", "model": "gpt-6.2-sol"}, {"provider": "anthropic", "model": "claude-opus-5-5"},

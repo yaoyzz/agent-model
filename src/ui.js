@@ -1,22 +1,22 @@
-// bot-model shared UI.
+// agent-model shared UI.
 //
 // This file is NOT loaded directly. tools/build.mjs wraps it twice:
 //   desktop/plugin.js          ESM for the Hermes desktop app (@hermes/plugin-sdk host)
 //   dashboard/dist/index.js    IIFE for the web dashboard (window.__HERMES_PLUGIN_SDK__ host)
 // Keep it plain ES2020 with no imports and no JSX: everything host-specific arrives via `env`:
 //   env.React                     React namespace (createElement + hooks)
-//   env.request(path, opts)       JSON request to /api/plugins/bot-model<path>; rejects with Error
+//   env.request(path, opts)       JSON request to /api/plugins/agent-model<path>; rejects with Error
 //   env.Icon?                     optional ({ name }) => element for codicons (desktop only)
 //   env.version?                  plugin version baked in by the build (stale-backend check)
 
 /* eslint-disable no-unused-vars */
-function createBotModelApp(env) {
+function createAgentModelApp(env) {
   const React = env.React
   const h = React.createElement
   const { useState, useEffect, useMemo, useRef, useCallback } = React
   const request = env.request
 
-  const STYLE_ID = 'bot-model-style'
+  const STYLE_ID = 'agent-model-style'
   const POLL_MS = 30000
   const CHECK_DEBOUNCE_MS = 650
 
@@ -52,7 +52,7 @@ function createBotModelApp(env) {
     return ch ? ch.toUpperCase() : '?'
   }
 
-  // Mirrors bot_model_core.next_rule_name: the lowest "New rule N" not taken.
+  // Mirrors agent_model_core.next_rule_name: the lowest "New rule N" not taken.
   function nextRuleName(rules) {
     const taken = new Set((rules || []).map(r => String(r.name || '').trim().toLowerCase()))
     let n = 0
@@ -726,7 +726,7 @@ function createBotModelApp(env) {
   // page
   // ------------------------------------------------------------------------------------------
 
-  function BotModelPage() {
+  function AgentModelPage() {
     const [state, setState] = useState(null)
     const [loadError, setLoadError] = useState('')
     const [busy, setBusy] = useState(false)
@@ -874,8 +874,8 @@ function createBotModelApp(env) {
     let body
     if (!state && loadError) {
       body = h('div', { className: 'bm-banner bm-banner--error' },
-        'Could not load bot-model: ', loadError,
-        h('p', { className: 'bm-muted' }, 'Make sure the plugin backend is enabled: hermes plugins enable bot-model, then restart the gateway/dashboard.'),
+        'Could not load agent-model: ', loadError,
+        h('p', { className: 'bm-muted' }, 'Make sure the plugin backend is enabled: hermes plugins enable agent-model, then restart the gateway/dashboard.'),
         h(Btn, { onClick: () => load(false, true) }, 'Retry'))
     } else if (!state) {
       body = h('div', { className: 'bm-muted bm-loading' }, 'Loading bots\u2026')
@@ -918,7 +918,7 @@ function createBotModelApp(env) {
       state && env.version && state.backend_version !== env.version
         ? h('div', { className: 'bm-banner bm-banner--warn' },
             h('strong', null, '\u26A0 Restart needed. '),
-            'This page is bot-model ' + env.version + ' but the Hermes backend still runs ' +
+            'This page is agent-model ' + env.version + ' but the Hermes backend still runs ' +
             (state.backend_version ? state.backend_version : 'an older version') +
             ', so some actions (like creating a rule by dropping a bot on empty space) fail. Restart the Hermes gateway / dashboard (or quit and reopen Hermes Desktop) to load the update.')
         : null,
@@ -945,17 +945,17 @@ function createBotModelApp(env) {
     if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return
     const el = document.createElement('style')
     el.id = STYLE_ID
-    el.textContent = BOT_MODEL_CSS
+    el.textContent = AGENT_MODEL_CSS
     document.head.appendChild(el)
   }
 
   // Lets hosts/tools read which build rendered the page (the preview reports it as the backend's).
-  BotModelPage.version = env.version || ''
+  AgentModelPage.version = env.version || ''
 
-  return { BotModelPage, dispose: () => { const el = document.getElementById(STYLE_ID); if (el) el.remove() } }
+  return { AgentModelPage, dispose: () => { const el = document.getElementById(STYLE_ID); if (el) el.remove() } }
 }
 
-const BOT_MODEL_CSS = `
+const AGENT_MODEL_CSS = `
 .bm-root {
   --bm-fg: var(--ui-text-primary, var(--color-foreground, CanvasText));
   --bm-muted: var(--ui-text-tertiary, var(--color-muted-foreground, GrayText));

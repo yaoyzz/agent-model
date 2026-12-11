@@ -158,7 +158,7 @@ async function exercise(Page, backend) {
   assert.ok(container.textContent.includes('1 rule needs attention'))
   assert.equal(container.querySelector('h1').textContent, 'Configure your agent teams')
   assert.equal(container.querySelector('.bm-banner--warn'), null, 'no restart banner when versions match')
-  assert.ok(!document.getElementById('bot-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
+  assert.ok(!document.getElementById('agent-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
 
   // An older backend still loaded in the gateway -> restart banner.
   backend.backendVersion = '0.1.0'
@@ -182,7 +182,7 @@ async function exercise(Page, backend) {
   assert.equal(container.querySelector('.bm-refresh').textContent, '\u21BBRefresh', 'label is stable')
   await waitFor(() => !container.querySelector('.bm-refresh-icon--spin'), 'refresh done')
   backend.slowState = false
-  assert.ok(document.getElementById('bot-model-style'), 'styles injected')
+  assert.ok(document.getElementById('agent-model-style'), 'styles injected')
 
   // Unassigned column lists the other bots; beta's own model is flagged too.
   const unassigned = container.querySelector('section[aria-label="Unassigned bots"]')
@@ -343,27 +343,27 @@ test('dashboard bundle registers and works against the dashboard SDK', async () 
   window.__HERMES_PLUGIN_SDK__ = {
     React,
     fetchJSON: (url, init = {}) => {
-      assert.ok(url.startsWith('/api/plugins/bot-model/'), url)
+      assert.ok(url.startsWith('/api/plugins/agent-model/'), url)
       if (init.body) assert.equal(init.headers['Content-Type'], 'application/json')
-      return backend.handle(url.slice('/api/plugins/bot-model'.length), { method: init.method, body: init.body ? JSON.parse(init.body) : undefined })
+      return backend.handle(url.slice('/api/plugins/agent-model'.length), { method: init.method, body: init.body ? JSON.parse(init.body) : undefined })
     }
   }
   window.__HERMES_PLUGINS__ = { register: (name, C) => { registered[name] = C } }
   new Function(readFileSync(join(root, 'dashboard', 'dist', 'index.js'), 'utf8'))()
-  assert.equal(typeof registered['bot-model'], 'function')
-  await exercise(registered['bot-model'], backend)
-  document.getElementById('bot-model-style')?.remove()
+  assert.equal(typeof registered['agent-model'], 'function')
+  await exercise(registered['agent-model'], backend)
+  document.getElementById('agent-model-style')?.remove()
 })
 
 test('desktop bundle registers page, nav and palette through the plugin SDK', async () => {
   const backend = makeBackend()
-  const dir = mkdtempSync(join(tmpdir(), 'bot-model-ui-'))
+  const dir = mkdtempSync(join(tmpdir(), 'agent-model-ui-'))
   try {
     let navigated = null
-    globalThis.__botModelTestHost = { navigate: p => { navigated = p } }
+    globalThis.__agentModelTestHost = { navigate: p => { navigated = p } }
     const shim = join(dir, 'sdk.mjs')
     writeFileSync(shim, "export const ROUTES_AREA = 'routes'\nexport const SIDEBAR_NAV_AREA = 'sidebar.nav'\n" +
-      "export const PALETTE_AREA = 'palette'\nexport const host = globalThis.__botModelTestHost\n")
+      "export const PALETTE_AREA = 'palette'\nexport const host = globalThis.__agentModelTestHost\n")
     // Same rewrite the desktop loader does: bare specifiers → the host's modules.
     const src = readFileSync(join(root, 'desktop', 'plugin.js'), 'utf8')
       .replace("from '@hermes/plugin-sdk'", `from '${pathToFileURL(shim).href}'`)
@@ -373,7 +373,7 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
     const file = join(dir, 'plugin.mjs')
     writeFileSync(file, src)
     const plugin = (await import(pathToFileURL(file).href)).default
-    assert.equal(plugin.id, 'bot-model')
+    assert.equal(plugin.id, 'agent-model')
 
     let contributions = []
     const disposers = []
@@ -383,16 +383,16 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
       registerMany: list => { contributions = list; return () => {} }
     })
     const byId = Object.fromEntries(contributions.map(c => [c.id, c]))
-    assert.deepEqual(byId.page.data, { path: '/bot-model' })
+    assert.deepEqual(byId.page.data, { path: '/agent-model' })
     assert.equal(byId.nav.area, 'sidebar.nav')
-    assert.equal(byId.nav.data.path, '/bot-model')
+    assert.equal(byId.nav.data.path, '/agent-model')
     byId.open.data.run()
-    assert.equal(navigated, '/bot-model')
+    assert.equal(navigated, '/agent-model')
 
     const Page = () => byId.page.render()
     await exercise(Page, backend)
     disposers.forEach(fn => fn())
-    assert.equal(document.getElementById('bot-model-style'), null, 'styles removed on dispose')
+    assert.equal(document.getElementById('agent-model-style'), null, 'styles removed on dispose')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
