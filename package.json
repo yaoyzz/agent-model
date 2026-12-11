@@ -1,0 +1,18 @@
+{
+  "name": "hermes-bot-model",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Hermes plugin: model rules for bots (UI build + tests only; the plugin itself needs no npm install)",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build.mjs",
+    "check": "node tools/build.mjs --check && node --check desktop/plugin.js && node --check dashboard/dist/index.js",
+    "test": "node --test tests/ui.test.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

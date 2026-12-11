@@ -1,0 +1,11 @@
+name: bot-model
+version: "0.1.0"
+manifest_version: 2
+description: Define model rules (default + fallback model) once and assign them to your bots by drag and drop, with warnings for outdated or unusable models.
+author: K12
+license: MIT
+requires_hermes: ">=1.0.0"
+tags: [models, bots, profiles, desktop, dashboard, fallback]
+provides_tools: []
+provides_hooks: []
+requires_env: []

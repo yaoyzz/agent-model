@@ -1,0 +1,13 @@
+{
+  "name": "bot-model",
+  "label": "Bot Models",
+  "description": "Model rules (default + fallback) assigned to bots by drag and drop",
+  "icon": "Bot",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/bot-model",
+    "position": "after:skills"
+  },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

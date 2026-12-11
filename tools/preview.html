@@ -1,0 +1,105 @@
+<!doctype html>
+<!--
+  Visual preview of the bot-model page with mock data — no Hermes needed.
+  Open this file in a browser (React is loaded from esm.sh). Query flags:
+    ?theme=light    light palette        ?editor=1   open the rule editor
+-->
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>bot-model preview</title>
+  <style>
+    html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body {
+      --ui-text-primary: #e6e6e6; --ui-text-tertiary: #8b8f96; --ui-stroke-secondary: #2f3238;
+      --ui-bg-card: #1b1d21; --ui-bg-elevated: #23262b; --ui-accent: #6aa1ff; --ui-row-hover-background: #2a2d33;
+      --ui-yellow: #d9a93a; --ui-red: #ef6b5f; --ui-green: #5cc27a; --ui-bg-input: #17191c;
+      background: #141518; color: var(--ui-text-primary);
+    }
+    body.light {
+      --ui-text-primary: #1f2328; --ui-text-tertiary: #6e7781; --ui-stroke-secondary: #d0d7de;
+      --ui-bg-card: #ffffff; --ui-bg-elevated: #ffffff; --ui-accent: #2f6fde; --ui-row-hover-background: #f0f2f5;
+      --ui-yellow: #b07d0a; --ui-red: #cf222e; --ui-green: #1a7f37; --ui-bg-input: #ffffff;
+      background: #f6f8fa;
+    }
+    #root { height: 100%; }
+  </style>
+  <script type="importmap">
+    { "imports": { "react": "https://esm.sh/react@19", "react-dom/client": "https://esm.sh/react-dom@19/client" } }
+  </script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="module">
+    import * as React from 'react'
+    import { createRoot } from 'react-dom/client'
+
+    const params = new URLSearchParams(location.search)
+    if (params.get('theme') === 'light') document.body.classList.add('light')
+
+    const R = (provider, model) => ({ provider, model })
+    const OPUS = R('anthropic', 'claude-opus-5-5'), SONNET = R('anthropic', 'claude-sonnet-5-5')
+    const SOL = R('openai-codex', 'gpt-6.2-sol'), LUNA = R('openai-codex', 'gpt-6-luna'), OLD = R('openai-codex', 'gpt-5.4')
+    const DEP = R('anthropic', 'claude-opus-4-5')
+    const k = r => r ? [r.provider, r.model, ''].join('::') : ''
+    const ok = { status: 'ok', issues: [], checked: ['catalog'] }
+    const health = {
+      [k(OPUS)]: ok, [k(SONNET)]: ok, [k(SOL)]: ok, [k(LUNA)]: ok,
+      [k(OLD)]: { status: 'error', checked: ['retirement'], issues: [{ level: 'error', code: 'retired', message: 'Retired by openai-codex on 2026-08-31; requests will fail. Suggested replacement: gpt-6-sol.' }] },
+      [k(DEP)]: { status: 'warning', checked: ['models.dev', 'catalog'], issues: [{ level: 'warning', code: 'deprecated', message: 'claude-opus-4-5 is marked deprecated by anthropic; it may stop working soon.' }] }
+    }
+    let rules = [
+      { id: 'r1', name: 'Deep thinkers', primary: OPUS, fallback: SOL, bots: ['planner', 'reviewer'] },
+      { id: 'r2', name: 'Fast & cheap', primary: LUNA, fallback: SONNET, bots: ['usage-checker'] },
+      { id: 'r3', name: 'Legacy', primary: DEP, fallback: OLD, bots: ['dmus'] }
+    ]
+    const bots = [
+      ['default', SOL, null], ['planner', OPUS, SOL], ['reviewer', SONNET, SOL], ['usage-checker', LUNA, SONNET],
+      ['dmus', DEP, OLD], ['blocker-resolver', OPUS, null], ['storage-manager', OLD, null], ['cache-refresher', LUNA, null]
+    ].map(([name, primary, fallback]) => ({ name, display_name: '', is_default: name === 'default', primary, fallback }))
+    const state = () => ({
+      rules: rules.map(r => ({ ...r, primary_key: k(r.primary), fallback_key: k(r.fallback) })),
+      bots: bots.map(b => {
+        const rule = rules.find(r => r.bots.includes(b.name))
+        const drift = b.name === 'reviewer'
+        return { ...b, primary_key: k(b.primary), fallback_key: k(b.fallback), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '' }
+      }),
+      health, catalog_pending: false
+    })
+    const api = async (path, opts = {}) => {
+      await new Promise(r => setTimeout(r, 120))
+      const body = opts.body ? JSON.parse(opts.body) : undefined
+      if (path.startsWith('/state')) return state()
+      if (path === '/assign') {
+        rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
+        const rule = rules.find(r => r.id === body.rule_id)
+        if (rule) Object.assign(bots.find(b => b.name === body.bot), { primary: rule.primary, fallback: rule.fallback })
+        return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
+      }
+      if (path === '/rules' && opts.method === 'POST') { rules.push({ id: 'r' + Date.now(), ...body, bots: [] }); return { state: state(), applied: [] } }
+      if (path.startsWith('/catalog')) return { providers: [{ id: 'anthropic', label: 'Anthropic', authenticated: true }, { id: 'openai-codex', label: 'OpenAI Codex', authenticated: true }], models: ['claude-opus-5-5', 'claude-sonnet-5-5'] }
+      if (path.startsWith('/check')) return { health: path.includes('gpt-5.4') ? health[k(OLD)] : ok }
+      return { state: state(), applied: [] }
+    }
+
+    let Page
+    window.__HERMES_PLUGIN_SDK__ = { React, fetchJSON: (url, init) => api(url.replace('/api/plugins/bot-model', ''), init || {}) }
+    window.__HERMES_PLUGINS__ = { register: (_name, C) => { Page = C } }
+    const s = document.createElement('script')
+    s.src = '../dashboard/dist/index.js'
+    s.onload = () => {
+      createRoot(document.getElementById('root')).render(React.createElement(Page))
+      if (params.get('editor')) setTimeout(() => {
+        const btn = [...document.querySelectorAll('button')].find(b => b.textContent.includes('New rule'))
+        btn && btn.click()
+        setTimeout(() => {
+          const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })) }
+          const inputs = document.querySelectorAll('.bm-modal input.bm-input')
+          set(inputs[0], 'Archive'); set(inputs[1], 'openai-codex'); set(inputs[2], 'gpt-5.4'); set(inputs[3], 'anthropic'); set(inputs[4], 'claude-opus-5-5')
+        }, 200)
+      }, 600)
+    }
+    document.body.appendChild(s)
+  </script>
+</body>
+</html>

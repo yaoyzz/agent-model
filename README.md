@@ -1,2 +1,139 @@
 # bot-model
-Hermes Agent Plugin
+
+A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
+
+Create a **rule** (a default model plus an optional fallback model), then **drag bots** from the
+*Unassigned* column onto the rule. The plugin writes the rule's models into every member bot's
+config. Change the rule later and every bot that follows it is updated at once.
+
+Rules show a **⚠ warning sign** when their model is outdated or can no longer be used.
+
+![preview](docs/preview.png)
+
+## Features
+
+- **Rules**: a name, a default model (`provider` + `model`) and an optional fallback model. Custom
+  endpoints can set a base URL.
+- **Drag and drop** between *Unassigned* and rules. A small menu on each bot card does the same
+  thing without dragging.
+- **Applies to real config**: assigning a bot sets `model.default` / `model.provider` and
+  `fallback_model` in that bot's `config.yaml`. Other settings and comments are kept.
+- **Outdated-model warnings** for each rule model and each bot's current model:
+
+  | Sign | Meaning |
+  |---|---|
+  | ⚠ **Retired** (red) | The provider has retired the model (Hermes' retirement list), so requests fail. Shows the suggested replacement when there is one. |
+  | ⚠ **Unavailable** (red) | The model is not in the provider's current model list. |
+  | ⚠ **Unknown provider** (red) | This Hermes install doesn't know the provider. |
+  | ⚠ **Deprecated** (yellow) | models.dev marks the model as deprecated, so it may stop working soon. |
+
+  The rule editor checks the model as you type. Models on custom/local endpoints and relays can't
+  be verified, so they never show a warning.
+- **Drift detection**: if a bot's model is changed somewhere else (`hermes model`, the Bots
+  editor), its card shows ↻. **Apply** on the rule sets it back.
+- **Safe by default**: before a bot's model blocks are changed, the old ones are added to
+  `plugin-data/bot-model/backups/<bot>.jsonl`. When a bot is moved back to *Unassigned* or a rule
+  is deleted, its config stays as it is.
+- **Two surfaces, one UI**: a *Bot models* page in **Hermes Desktop** (sidebar entry and ⌘K
+  palette command "Open bot models") and a **Bot Models** tab in the web dashboard
+  (`hermes dashboard`).
+
+Bots are Hermes profiles (`default` plus every `hermes profile`). Rules are stored once for the
+whole install in `<hermes home>/plugin-data/bot-model/rules.json`, so every profile sees the
+same rules.
+
+## Install
+
+Requires Hermes Agent **1.0.0 or newer**.
+
+```bash
+# from GitHub (after you push this repo)
+hermes plugins install <owner>/<repo> --enable
+
+# or straight from a Git URL
+hermes plugins install https://github.com/<owner>/<repo>.git --enable
+```
+
+Then:
+
+1. **Restart the gateway / dashboard** so the backend (`dashboard/plugin_api.py`) is loaded.
+   The backend only loads when `bot-model` is listed in `plugins.enabled`. `--enable` or
+   `hermes plugins enable bot-model` adds it there.
+2. **Hermes Desktop**: open **Capabilities → Plugins** and turn on **bot-model**. Desktop halves
+   of plugins are opt-in. Then open **Bot models** from the sidebar, or press ⌘K / Ctrl+K and
+   run "Open bot models".
+3. **Web dashboard**: the **Bot Models** tab appears after the skills tab.
+
+One-click link for a README or website (it opens a confirmation dialog in Hermes Desktop):
+
+```html
+<a href="hermes://plugin/install?repo=<owner>/<repo>&enable=1">Install bot-model in Hermes</a>
+```
+
+Update with `hermes plugins update bot-model`, remove with `hermes plugins remove bot-model`.
+Removing the plugin leaves `plugin-data/bot-model/` (your rules and backups) in place.
+
+## How a rule is applied
+
+For each bot on the rule, the plugin rewrites that bot's `config.yaml` like this:
+
+```yaml
+model:
+  default: claude-opus-5-5     # rule default model
+  provider: anthropic          # rule default provider
+  # base_url / api_mode / inline keys from a different provider are removed, as `hermes model` does
+fallback_model:                # replaced by the rule's fallback; removed if the rule has none
+  provider: openai-codex
+  model: gpt-6.2-sol
+```
+
+- If the provider stays the same, the bot keeps its endpoint settings (`base_url`, `key_env`, …).
+- If the provider changes, settings tied to the old endpoint (`base_url`, `api_mode`, `api_key`,
+  `key_env`, `context_length`) are removed. Hermes then works them out again for the new provider.
+- Sessions that are already running keep their model. New sessions and turns use the new one.
+
+## API
+
+The backend is mounted at `/api/plugins/bot-model/`:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
+| POST | `/rules` | create `{name, primary:{provider,model,base_url?}, fallback?}` |
+| PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
+| DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |
+| POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |
+| POST | `/assign` | `{bot, rule_id or null}` move a bot |
+| POST | `/reorder` | `{order:[rule ids]}` |
+| GET | `/catalog[?provider=]` | providers, plus that provider's models |
+| GET | `/check?provider=&model=[&base_url=]` | health of a single model |
+
+## Development
+
+```
+bot-model/
+  plugin.yaml, __init__.py      agent manifest (no tools, hooks or skills)
+  dashboard/manifest.json       dashboard tab + backend declaration
+  dashboard/plugin_api.py       FastAPI routes; the Hermes adapters live here
+  dashboard/bot_model_core.py   pure logic (rules, config rewrite, health); stdlib only
+  dashboard/dist/index.js       GENERATED web-dashboard bundle
+  desktop/plugin.js             GENERATED Hermes Desktop bundle
+  src/ui.js                     the ONE UI source both bundles are built from
+  tools/build.mjs               wraps src/ui.js for each host (no dependencies)
+  tools/preview.html            open in a browser to preview the page with mock data
+  tests/                        Python (core + API) and Node (both bundles in jsdom) tests
+```
+
+Edit `src/ui.js` and run `node tools/build.mjs`. The generated bundles are committed so that
+installing the plugin needs no build step.
+
+```bash
+node tools/build.mjs                 # regenerate bundles
+python -m unittest discover -s tests # core tests; API tests also run when hermes_cli is importable
+npm install && npm test              # renders both bundles in jsdom and drives the UI
+hermes plugins validate .            # the catalog admission check
+```
+
+## License
+
+MIT
