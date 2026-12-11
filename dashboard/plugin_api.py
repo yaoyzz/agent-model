@@ -463,9 +463,37 @@ def reorder_rules(body: dict = Body(...)):
         return _mutation_response(data)
 
 
+def _md_models(provider: str) -> dict:
+    try:
+        from agent.models_dev import _get_provider_models
+        models = _get_provider_models(provider) or {}
+    except Exception:
+        return {}
+    return models if isinstance(models, dict) else {}
+
+
+def _main_provider() -> str:
+    """Provider of the default profile's model: the account the user mainly signed in with."""
+    try:
+        from hermes_cli.config import read_user_config_raw
+        cfg = read_user_config_raw(_hermes_root() / "config.yaml") or {}
+    except Exception:
+        return ""
+    route = core.route_from_model_block(cfg.get("model"))
+    return (route or {}).get("provider") or ""
+
+
 @router.get("/catalog")
 def catalog(provider: str = Query("", description="Also list this provider's models")):
-    out: dict[str, Any] = {"providers": _providers(), "models": []}
+    rows = _providers()
+    main = _main_provider()
+    ordered = core.order_providers(rows, core.pick_default_provider(rows, main))
+    out: dict[str, Any] = {
+        "providers": ordered,
+        "default_provider": core.pick_default_provider(ordered, main),
+        "models": [],
+        "model_info": {},
+    }
     provider = provider.strip()
     if provider:
         fut = _catalog_future(provider)
@@ -474,7 +502,18 @@ def catalog(provider: str = Query("", description="Also list this provider's mod
                 fut.result(timeout=CATALOG_WAIT)
             except Exception:
                 pass
-        out["models"] = _catalog_cached(provider) or []
+        ids = _catalog_cached(provider) or []
+        md = _md_models(provider)
+        dates, info = {}, {}
+        for mid, entry in md.items():
+            if isinstance(entry, dict) and entry.get("release_date"):
+                dates[str(mid)] = entry["release_date"]
+        for mid in ids:
+            entry = md.get(mid) or md.get(mid.split(":", 1)[0])
+            if isinstance(entry, dict) and (entry.get("status") or entry.get("name")):
+                info[mid] = {k: entry[k] for k in ("name", "status", "release_date") if entry.get(k)}
+        out["models"] = core.sort_models_latest_first(ids, dates)
+        out["model_info"] = info
     return out
 
 

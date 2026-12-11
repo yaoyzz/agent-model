@@ -2,7 +2,7 @@
 <!--
   Visual preview of the bot-model page with mock data — no Hermes needed.
   Open this file in a browser (React is loaded from esm.sh). Query flags:
-    ?theme=light    light palette        ?editor=1   open the rule editor
+    ?theme=light    light palette        ?editor=1   open the rule editor   &dropdown=provider|model  open a dropdown
 -->
 <html>
 <head>
@@ -13,7 +13,7 @@
     body {
       --ui-text-primary: #e6e6e6; --ui-text-tertiary: #8b8f96; --ui-stroke-secondary: #2f3238;
       --ui-bg-card: #1b1d21; --ui-bg-elevated: #23262b; --ui-accent: #6aa1ff; --ui-row-hover-background: #2a2d33;
-      --ui-yellow: #d9a93a; --ui-red: #ef6b5f; --ui-green: #5cc27a; --ui-bg-input: #17191c;
+      --ui-yellow: #d9a93a; --ui-red: #ef6b5f; --ui-green: #5cc27a; --ui-bg-input: #fcfcfc; /* Desktop pins this to white in every theme */
       background: #141518; color: var(--ui-text-primary);
     }
     body.light {
@@ -77,7 +77,19 @@
         return { state: state(), applied: rule ? [{ bot: body.bot, changed: true, error: '' }] : [] }
       }
       if (path === '/rules' && opts.method === 'POST') { rules.push({ id: 'r' + Date.now(), ...body, bots: [] }); return { state: state(), applied: [] } }
-      if (path.startsWith('/catalog')) return { providers: [{ id: 'anthropic', label: 'Anthropic', authenticated: true }, { id: 'openai-codex', label: 'OpenAI Codex', authenticated: true }], models: ['claude-opus-5-5', 'claude-sonnet-5-5'] }
+      if (path.startsWith('/catalog')) {
+        const prov = new URLSearchParams(path.split('?')[1] || '').get('provider')
+        const models = {
+          anthropic: ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-5-20251101'],
+          'openai-codex': ['gpt-6.2-sol', 'gpt-6.2-sol-900k', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna', 'gpt-5.6-luna']
+        }[prov] || []
+        const P = (id, label, s, d) => ({ id, label, authenticated: s, signed_in: s, default: Boolean(d) })
+        return {
+          providers: [P('openai-codex', 'OpenAI Codex', true, true), P('anthropic', 'Anthropic', true), P('nous', 'Nous Portal', true), P('google-ai-ultra', 'Google AI Ultra', true),
+            P('openrouter', 'OpenRouter', false), P('openai-api', 'OpenAI API', false), P('gemini', 'Google Gemini', false), P('deepseek', 'DeepSeek', false), P('xai', 'xAI', false), P('custom', 'Custom endpoint', true)],
+          default_provider: 'openai-codex', models, model_info: { 'claude-opus-4-5-20251101': { status: 'deprecated' } }
+        }
+      }
       if (path.startsWith('/check')) return { health: path.includes('gpt-5.4') ? health[k(OLD)] : ok }
       return { state: state(), applied: [] }
     }
@@ -95,6 +107,15 @@
         setTimeout(() => {
           const set = (el, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v); el.dispatchEvent(new Event('input', { bubbles: true })) }
           const inputs = document.querySelectorAll('.bm-modal input.bm-input')
+          const dd = params.get('dropdown')
+          if (dd) {
+            set(inputs[0], 'Deep thinkers')
+            const toggles = document.querySelectorAll('.bm-modal .bm-combo-toggle')
+            const down = el => el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+            if (dd === 'provider') { down(toggles[0]); setTimeout(() => down(document.querySelectorAll('.bm-combo-opt')[1]), 150); setTimeout(() => down(toggles[0]), 300) }
+            else setTimeout(() => down(toggles[1]), 600)
+            return
+          }
           set(inputs[0], 'Archive'); set(inputs[1], 'openai-codex'); set(inputs[2], 'gpt-5.4'); set(inputs[3], 'anthropic'); set(inputs[4], 'claude-opus-5-5')
         }, 200)
       }, 600)

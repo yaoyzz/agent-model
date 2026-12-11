@@ -10,10 +10,15 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 ![preview](docs/preview.png)
 
+![rule editor](docs/preview-editor.png)
+
 ## Features
 
 - **Rules**: a name, a default model (`provider` + `model`) and an optional fallback model. Custom
   endpoints can set a base URL.
+- **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules
+  start on your main one), then other providers by popularity. The model list shows that provider's
+  available models, newest first. You can still type any id.
 - **Drag and drop** between *Unassigned* and rules. A small menu on each bot card does the same
   thing without dragging.
 - **Applies to real config**: assigning a bot sets `model.default` / `model.provider` and
@@ -105,7 +110,7 @@ The backend is mounted at `/api/plugins/bot-model/`:
 | POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |
 | POST | `/assign` | `{bot, rule_id or null}` move a bot |
 | POST | `/reorder` | `{order:[rule ids]}` |
-| GET | `/catalog[?provider=]` | providers, plus that provider's models |
+| GET | `/catalog[?provider=]` | providers (signed-in first) + `default_provider`, plus that provider's models newest first |
 | GET | `/check?provider=&model=[&base_url=]` | health of a single model |
 
 ## Development

@@ -499,3 +499,135 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         })
 
     return {"rules": rules_out, "bots": bots_out, "health": health_map, "generated_at": _now()}
+
+
+# -- editor ordering ----------------------------------------------------------------------------
+
+# Rough popularity of Hermes providers (most used first). Providers not listed keep Hermes' order
+# after these; "custom" (your own endpoint) always goes last.
+POPULAR_PROVIDERS = (
+    "openrouter", "anthropic", "openai-api", "openai-codex", "gemini", "google-ai-ultra", "nous",
+    "deepseek", "xai", "xai-oauth", "bedrock", "vertex", "azure-foundry", "ollama-cloud", "lmstudio",
+    "fireworks", "huggingface", "zai", "kimi-coding", "minimax", "qwen-oauth", "alibaba", "nvidia",
+    "ai-gateway", "deepinfra", "novita", "kilocode", "opencode-zen", "opencode-go", "moa",
+)
+
+
+def order_providers(rows: list[dict], default_provider: str = "") -> list[dict]:
+    """Signed-in providers first (the default one leading), then the rest by popularity.
+
+    Each row gets ``signed_in`` (same as ``authenticated``) and ``default`` flags. Duplicate ids are
+    dropped. Providers missing from :data:`POPULAR_PROVIDERS` keep Hermes' order after the listed
+    ones; ``custom`` endpoints always come last.
+    """
+    rank = {pid: i for i, pid in enumerate(POPULAR_PROVIDERS)}
+    seen: set[str] = set()
+    unique = []
+    for i, row in enumerate(rows):
+        pid = str(row.get("id") or "")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        unique.append((i, row))
+    default_provider = (default_provider or "").strip().lower()
+
+    def key(item):
+        i, row = item
+        pid = str(row["id"]).lower()
+        return (
+            1 if pid.startswith("custom") else 0,     # "custom" last
+            0 if row.get("authenticated") else 1,      # signed in first
+            0 if pid == default_provider else 1,       # the user's main provider leads
+            rank.get(pid, len(rank)),                  # popularity
+            i,                                         # Hermes' own order as tie-break
+        )
+
+    out = []
+    for _i, row in sorted(unique, key=key):
+        r = dict(row)
+        r["signed_in"] = bool(row.get("authenticated"))
+        r["default"] = str(row["id"]).lower() == default_provider
+        out.append(r)
+    return out
+
+
+def pick_default_provider(rows: list[dict], preferred: str = "") -> str:
+    """The provider new rules start with: the user's main provider when it is signed in, else the
+    first signed-in non-custom provider in ``rows`` order, else ``""``."""
+    signed = [str(r["id"]) for r in rows if r.get("authenticated") and r.get("id")]
+    pref = (preferred or "").strip().lower()
+    for pid in signed:
+        if pid.lower() == pref:
+            return pid
+    for pid in signed:
+        if not pid.lower().startswith("custom"):
+            return pid
+    return ""
+
+
+_DATE_TOKEN = re.compile(r"^(20\d{2})(\d{2})(\d{2})$")
+_VERSION_TOKEN = re.compile(r"^[a-z]?(\d{1,3}(?:\.\d{1,3})*)$")
+
+
+def model_version(model_id: str) -> tuple[tuple[int, ...], str]:
+    """``(version numbers, "YYYY-MM-DD" or "")`` parsed from a model id.
+
+    ``claude-opus-4-5-20251101`` -> ``((4, 5), "2025-11-01")``; ``gpt-6.2-sol-900k`` -> ``((6, 2), "")``;
+    ``deepseek-v4-pro`` -> ``((4,), "")``. Only the first run of numeric tokens is the version.
+    """
+    name = str(model_id).rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    version: list[int] = []
+    date = ""
+    in_run = False
+    for tok in re.split(r"[-_\s]+", name):
+        d = _DATE_TOKEN.match(tok)
+        if d:
+            date = date or "%s-%s-%s" % d.groups()
+            in_run = False
+            continue
+        v = _VERSION_TOKEN.match(tok)
+        if v and (not version or in_run):
+            version.extend(int(x) for x in v.group(1).split("."))
+            in_run = True
+        else:
+            in_run = False
+    return tuple(version), date
+
+
+def _date_num(date: str) -> int:
+    digits = re.sub(r"\D", "", str(date or ""))[:8]
+    return int(digits.ljust(8, "0")) if len(digits) >= 6 else 0
+
+
+def sort_models_latest_first(ids: list[str], release_dates: Optional[dict] = None) -> list[str]:
+    """Newest models first.
+
+    Compared by the version in the id (``5.5`` > ``5.1`` > ``5`` > ``4.8``), then by release date
+    (models.dev ``release_date`` or a ``YYYYMMDD`` suffix). Aggregator ids (``vendor/model``) stay
+    grouped by vendor in first-seen order. Unversioned ids follow the versioned ones of their
+    vendor; ``:variant`` ids follow their base model; remaining ties keep the provider's order.
+    """
+    release_dates = release_dates or {}
+    vendor_rank: dict[str, int] = {}
+    keyed = []
+    for i, mid in enumerate(dict.fromkeys(str(m) for m in ids if m)):
+        vendor = mid.rsplit("/", 1)[0].lstrip("~").lower() if "/" in mid else ""
+        vendor_rank.setdefault(vendor, len(vendor_rank))
+        version, date = model_version(mid)
+        base = mid.split(":", 1)[0]
+        date = (release_dates.get(mid) or release_dates.get(base)
+                or release_dates.get(base.rsplit("/", 1)[-1]) or date)
+        keyed.append((mid, vendor, version, _date_num(date), ":" in mid, i))
+
+    def key(item):
+        mid, vendor, version, date, variant, i = item
+        return (
+            vendor_rank[vendor],
+            0 if version else 1,
+            tuple(-x for x in version) + (1,),  # (5, 5) < (5,) < (4, 8) after negation
+            -date,
+            variant,
+            i,
+        )
+
+    return [k[0] for k in sorted(keyed, key=key)]

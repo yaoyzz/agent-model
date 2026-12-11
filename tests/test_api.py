@@ -62,6 +62,7 @@ class ApiTests(unittest.TestCase):
         self.api._providers = lambda: [{"id": "anthropic", "label": "Anthropic", "aliases": [], "authenticated": True},
                                        {"id": "openai-codex", "label": "Codex", "aliases": ["codex"], "authenticated": True}]
         self.api._providers_cache = (1e18, self.api._providers())
+        self.api._md_models = lambda p: {}
         app = FastAPI()
         app.include_router(self.api.router, prefix="/api/plugins/bot-model")
         self.client = TestClient(app)
@@ -166,7 +167,12 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(self.url("/check"), params={"provider": "", "model": ""}).status_code, 400)
         cat = self.client.get(self.url("/catalog"), params={"provider": "anthropic"}).json()
         self.assertEqual(cat["models"], ANTHROPIC_CATALOG)
-        self.assertEqual(cat["providers"][0]["id"], "anthropic")
+        # main config uses openai-codex (signed in) -> it is the default and listed first
+        self.assertEqual(cat["default_provider"], "openai-codex")
+        self.assertEqual([p["id"] for p in cat["providers"]], ["openai-codex", "anthropic"])
+        self.assertTrue(cat["providers"][0]["default"])
+        codex = self.client.get(self.url("/catalog"), params={"provider": "openai-codex"}).json()
+        self.assertEqual(codex["models"], ["gpt-6.2-sol", "gpt-6-sol", "gpt-6-luna"])
 
 
 if __name__ == "__main__":

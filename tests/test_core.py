@@ -180,6 +180,55 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(core.assess_route(OPUS, retirement=boom, md_status=boom, catalog=boom)["status"], "unknown")
 
 
+class OrderingTests(unittest.TestCase):
+    ROWS = [
+        {"id": "nous", "label": "Nous", "authenticated": True},
+        {"id": "fireworks", "label": "Fireworks", "authenticated": False},
+        {"id": "openrouter", "label": "OpenRouter", "authenticated": False},
+        {"id": "anthropic", "label": "Anthropic", "authenticated": True},
+        {"id": "openai-codex", "label": "Codex", "authenticated": True},
+        {"id": "gemini", "label": "Gemini", "authenticated": False},
+        {"id": "zzz-new", "label": "New", "authenticated": False},
+        {"id": "custom", "label": "Custom", "authenticated": True},
+        {"id": "custom", "label": "Custom", "authenticated": True},
+    ]
+
+    def test_signed_in_first_then_popularity_custom_last(self):
+        out = core.order_providers(self.ROWS, "openai-codex")
+        self.assertEqual([r["id"] for r in out],
+                         ["openai-codex", "anthropic", "nous", "openrouter", "gemini", "fireworks", "zzz-new", "custom"])
+        self.assertTrue(out[0]["default"] and out[0]["signed_in"])
+        self.assertFalse(out[3]["signed_in"])
+
+    def test_default_provider(self):
+        self.assertEqual(core.pick_default_provider(self.ROWS, "anthropic"), "anthropic")
+        self.assertEqual(core.pick_default_provider(self.ROWS, "openrouter"), "nous")   # not signed in
+        self.assertEqual(core.pick_default_provider([{"id": "custom", "authenticated": True}], ""), "")
+        self.assertEqual(core.pick_default_provider([], "x"), "")
+
+    def test_model_version(self):
+        self.assertEqual(core.model_version("claude-opus-4-5-20251101"), ((4, 5), "2025-11-01"))
+        self.assertEqual(core.model_version("gpt-6.2-sol-900k"), ((6, 2), ""))
+        self.assertEqual(core.model_version("deepseek/deepseek-v4-pro"), ((4,), ""))
+        self.assertEqual(core.model_version("claude-3-5-sonnet"), ((3, 5), ""))
+        self.assertEqual(core.model_version("~anthropic/claude-opus-latest"), ((), ""))
+
+    def test_latest_first(self):
+        anthropic = ["claude-opus-4-20250514", "claude-sonnet-4-6", "claude-opus-5-5", "claude-haiku-4-5-20251001",
+                     "claude-opus-4-8", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5-5"]
+        self.assertEqual(core.sort_models_latest_first(anthropic), [
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-opus-5",
+            "claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5-20251001", "claude-opus-4-20250514"])
+        codex = ["gpt-5.6-luna", "gpt-6-sol", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-sol-900k"]
+        self.assertEqual(core.sort_models_latest_first(codex),
+                         ["gpt-6.2-sol", "gpt-6.2-sol-900k", "gpt-6.1-terra", "gpt-6-sol", "gpt-5.6-luna"])
+
+    def test_release_dates_break_version_ties_and_vendors_stay_grouped(self):
+        ids = ["a/m-1", "a/m-1-mini", "b/x-2", "a/m-2", "a/m-2:batch", "b/x-3", "a/m-latest"]
+        out = core.sort_models_latest_first(ids, {"m-1-mini": "2026-05-01", "m-1": "2025-01-01"})
+        self.assertEqual(out, ["a/m-2", "a/m-2:batch", "a/m-1-mini", "a/m-1", "a/m-latest", "b/x-3", "b/x-2"])
+
+
 class StateTests(unittest.TestCase):
     def test_build_state(self):
         data = {"rules": [{"id": "r1", "name": "Smart", "primary": OPUS, "fallback": SOL, "bots": ["a", "ghost"]}]}

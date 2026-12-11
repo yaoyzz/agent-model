@@ -62,7 +62,7 @@ function makeBackend() {
     const method = opts.method || 'GET'
     const body = opts.body
     calls.push({ path, method, body })
-    if (path.startsWith('/state')) return state()
+    if (path.startsWith('/state')) return backend.slowState ? new Promise(r => setTimeout(() => r(state()), 150)) : state()
     if (path === '/assign') {
       rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
       const rule = rules.find(r => r.id === body.rule_id)
@@ -73,14 +73,29 @@ function makeBackend() {
       rules.push({ id: 'r' + (rules.length + 1), name: body.name, primary: body.primary, fallback: body.fallback, bots: [] })
       return { state: state(), applied: [] }
     }
-    if (path.startsWith('/catalog')) return { providers: [{ id: 'anthropic', label: 'Anthropic', authenticated: true }], models: ['claude-opus-5-5'] }
+    if (path.startsWith('/catalog')) {
+      const q = new URLSearchParams(path.split('?')[1] || '')
+      const models = { anthropic: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-8'], 'openai-codex': ['gpt-6.2-sol', 'gpt-6-luna'] }[q.get('provider')] || []
+      return {
+        providers: [
+          { id: 'openai-codex', label: 'OpenAI Codex', authenticated: true, signed_in: true, default: true },
+          { id: 'anthropic', label: 'Anthropic', authenticated: true, signed_in: true, default: false },
+          { id: 'openrouter', label: 'OpenRouter', authenticated: false, signed_in: false, default: false },
+          { id: 'custom', label: 'Custom endpoint', authenticated: true, signed_in: true, default: false }
+        ],
+        default_provider: 'openai-codex',
+        models,
+        model_info: { 'claude-opus-4-8': { status: 'deprecated' } }
+      }
+    }
     if (path.startsWith('/check')) {
       const q = new URLSearchParams(path.split('?')[1])
       return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] } }
     }
     throw new Error('404: {"detail":"no route ' + path + '"}')
   }
-  return { calls, handle }
+  const backend = { calls, handle, slowState: false }
+  return backend
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
@@ -128,6 +143,22 @@ async function exercise(Page, backend) {
   assert.match(warn.textContent, /Retired/)
   assert.match(warn.getAttribute('title'), /Retired by openai-codex/)
   assert.ok(container.textContent.includes('1 rule needs attention'))
+  assert.equal(container.querySelector('h1').textContent, 'Power your agent teams with rule of models')
+  assert.ok(!document.getElementById('bot-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
+
+  // Background polls never touch the Refresh button (it used to flicker "Checking…").
+  const refreshBtn = container.querySelector('.bm-refresh')
+  const before = refreshBtn.outerHTML
+  const states = backend.calls.filter(c => c.path.startsWith('/state')).length
+  await act(async () => { await new Promise(r => setTimeout(r, 50)) })
+  assert.equal(container.querySelector('.bm-refresh').outerHTML, before)
+  assert.ok(states >= 2, 'initial load + wait load happened silently')
+  backend.slowState = true
+  act(() => { refreshBtn.click() })
+  assert.ok(container.querySelector('.bm-refresh-icon--spin'), 'manual refresh spins the icon')
+  assert.equal(container.querySelector('.bm-refresh').textContent, '\u21BBRefresh', 'label is stable')
+  await waitFor(() => !container.querySelector('.bm-refresh-icon--spin'), 'refresh done')
+  backend.slowState = false
   assert.ok(document.getElementById('bot-model-style'), 'styles injected')
 
   // Unassigned column lists the other bots; beta's own model is flagged too.
@@ -159,6 +190,41 @@ async function exercise(Page, backend) {
   const modal = document.querySelector('.bm-modal')
   assert.ok(modal, 'editor open')
   const inputs = modal.querySelectorAll('input.bm-input')
+
+  // Provider defaults to the signed-in default provider.
+  await waitFor(() => inputs[1].value === 'openai-codex', 'default provider')
+  assert.equal(inputs[3].value, 'openai-codex', 'fallback also starts on the default provider')
+
+  // Provider dropdown: signed-in first, with ALL options even though one is already selected.
+  const listItems = () => [...document.querySelectorAll('.bm-combo-list .bm-combo-opt')].map(o => o.querySelector('.bm-combo-main').textContent)
+  const groups = () => [...document.querySelectorAll('.bm-combo-list .bm-combo-group')].map(g => g.textContent)
+  const toggle = i => modal.querySelectorAll('.bm-combo-toggle')[i]
+  await act(async () => { fire(toggle(0), 'mousedown') })
+  assert.deepEqual(listItems(), ['OpenAI Codex', 'Anthropic', 'OpenRouter', 'Custom endpoint'])
+  assert.deepEqual(groups(), ['Signed in', 'Other providers', 'Custom endpoint'])
+  // Pick Anthropic, reopen: still every provider, not just the selected one.
+  await act(async () => { fire(document.querySelectorAll('.bm-combo-list .bm-combo-opt')[1], 'mousedown') })
+  assert.equal(inputs[1].value, 'anthropic')
+  assert.equal(document.querySelector('.bm-combo-list'), null, 'closed after pick')
+  await act(async () => { fire(inputs[1], 'click') })
+  assert.equal(listItems().length, 4, 'reopening shows all providers')
+  await act(async () => { inputs[1].blur() })
+
+  // Model dropdown lists the provider's models (latest first, as served) with tags.
+  await act(async () => { inputs[2].focus() })
+  await waitFor(() => listItems().length === 3, 'anthropic models')
+  assert.deepEqual(listItems(), ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-8'])
+  assert.ok(document.querySelector('.bm-combo-list').textContent.includes('latest'))
+  assert.ok(document.querySelector('.bm-combo-badge--warn').textContent.includes('deprecated'))
+  await act(async () => { fire(document.querySelectorAll('.bm-combo-list .bm-combo-opt')[1], 'mousedown') })
+  assert.equal(inputs[2].value, 'claude-sonnet-5-5')
+  // Typing filters; reopening via the toggle shows everything again.
+  await act(async () => { setValue(inputs[2], 'opus') })
+  assert.deepEqual(listItems(), ['claude-opus-5-5', 'claude-opus-4-8'])
+  await act(async () => { fire(toggle(1), 'mousedown') })
+  await act(async () => { fire(toggle(1), 'mousedown') })
+  assert.equal(listItems().length, 3)
+  await act(async () => { inputs[2].blur() })
   await act(async () => {
     setValue(inputs[0], 'Legacy')
     setValue(inputs[1], 'openai-codex')
