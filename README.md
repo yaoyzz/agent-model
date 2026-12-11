@@ -10,7 +10,7 @@ A Hermes Agent plugin for managing **which model each bot uses** without editing
 > named **New rule 0**, **New rule 1**, and so on; rename them any time with *Edit*. The bot's
 > config is not rewritten, because the rule was copied from it.
 >
-> ![drag a bot onto empty space](docs/preview-drag.png)
+> ![drag a bot onto empty space](docs/screenshots/drag.png)
 
 Create a **rule** (a default model plus any number of fallback models, tried in order), then **drag bots** from the
 *Unassigned* column onto the rule. The plugin writes the rule's models into every member bot's
@@ -18,9 +18,9 @@ config. Change the rule later and every bot that follows it is updated at once.
 
 Rules show a **⚠ warning sign** when their model is outdated or can no longer be used.
 
-![preview](docs/preview.png)
+![preview](docs/screenshots/main.png)
 
-![rule editor](docs/preview-editor.png)
+![rule editor](docs/screenshots/editor.png)
 
 ## Features
 

@@ -92,7 +92,7 @@
         }[prov] || []
         const P = (id, label, s, d) => ({ id, label, authenticated: s, signed_in: s, default: Boolean(d) })
         return {
-          providers: [P('openai-codex', 'OpenAI Codex', true, true), P('anthropic', 'Anthropic', true), P('nous', 'Nous Portal', true), P('google-ai-ultra', 'Google AI Ultra', true),
+          providers: [P('openai-codex', 'OpenAI Codex', true, true), P('anthropic', 'Anthropic', true), P('nous', 'Nous Portal', true), P('google-ai-ultra', 'Google AI Ultra', false),
             P('openrouter', 'OpenRouter', false), P('openai-api', 'OpenAI API', false), P('gemini', 'Google Gemini', false), P('deepseek', 'DeepSeek', false), P('xai', 'xAI', false), P('custom', 'Custom endpoint', true)],
           default_provider: 'openai-codex', models, model_info: { 'claude-opus-4-5-20251101': { status: 'deprecated' } }
         }
@@ -136,6 +136,9 @@
             inputs = document.querySelectorAll('.bm-modal input.bm-input')
             set(inputs[0], 'Archive'); set(inputs[1], 'openai-codex'); set(inputs[2], 'gpt-5.4')
             set(inputs[3], 'anthropic'); set(inputs[4], 'claude-opus-5-5'); set(inputs[6], 'gpt-6.2-sol')
+            // Typing opens each field's suggestion list; close them for a clean picture.
+            setTimeout(() => document.querySelectorAll('.bm-modal input.bm-input[aria-expanded="true"]').forEach(el =>
+              el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))), 50)
           }, 100)
         }, 200)
       }, 600)
