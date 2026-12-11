@@ -36,6 +36,7 @@ export default {
   register(ctx) {
     const app = createBotModelApp({
       React,
+      version: '${version}',
       request: (path, opts) => ctx.rest(path, opts || {})
     })
     const Page = app.BotModelPage
@@ -83,7 +84,7 @@ ${ui.split('\n').map(l => (l ? '  ' + l : l)).join('\n')}
     return SDK.fetchJSON(API + path, init)
   }
 
-  const app = createBotModelApp({ React: SDK.React, request })
+  const app = createBotModelApp({ React: SDK.React, request, version: '${version}' })
   window.__HERMES_PLUGINS__.register('bot-model', app.BotModelPage)
 })()
 `

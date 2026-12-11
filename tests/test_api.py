@@ -183,6 +183,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("no model", resp.json()["detail"])
 
+    def test_catalog_falls_back_when_live_list_fails(self):
+        # e.g. Anthropic answering 401 inside the gateway process: the live list comes back empty.
+        self.api._fetch_catalog = lambda p: self._fake_catalog(p, {})
+        cat = self.client.get(self.url("/catalog"), params={"provider": "anthropic"}).json()
+        self.assertEqual(cat["models_source"], "offline")
+        self.assertTrue(cat["models"], "Hermes' curated Anthropic list is offered instead of nothing")
+        self.assertTrue(all(m.startswith("claude") for m in cat["models"]))
+        # ...but health never judges against that fallback list
+        check = self.client.get(self.url("/check"), params={"provider": "anthropic", "model": "claude-x"}).json()
+        self.assertEqual(check["health"]["status"], "unknown")
+
+    def test_state_reports_backend_version(self):
+        state = self.client.get(self.url("/state")).json()
+        version = [l for l in (ROOT / "plugin.yaml").read_text(encoding="utf-8").splitlines() if l.startswith("version:")][0]
+        self.assertIn(state["backend_version"], version)
+        self.assertTrue(state["backend_version"])
+
     def test_check_and_catalog(self):
         ok = self.client.get(self.url("/check"), params={"provider": "anthropic", "model": "claude-opus-5-5"}).json()
         self.assertEqual(ok["health"]["status"], "ok")

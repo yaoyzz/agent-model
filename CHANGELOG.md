@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0
+
+- Page title: "Configure your agent teams".
+- Fix: dropping a bot on empty space did nothing in a real browser. The drag allowed only "move"
+  while the page asked for "copy", so the browser cancelled the drop. Drags now allow both.
+  `tools/real-drag.mjs` checks this with a native Chrome drag.
+- Fix: a provider whose live model list fails in the gateway process (for example Anthropic
+  answering 401) showed no models. The editor now falls back to Hermes' curated list plus
+  models.dev. Health checks never use that fallback, and failures are retried after 60 s instead
+  of 10 min.
+- Providers: all signed-in providers (including the custom endpoint) form one block at the top.
+  The page also orders them itself, so this holds against an older backend.
+- The page warns when the backend still loaded in the gateway is older than the page ("Restart
+  needed"); `/state` reports `backend_version`.
+- An updated `bot_model_core.py` is never shadowed by a stale copy cached in a long-running process.
+
 ## 0.3.0
 
 - Drag a bot onto empty space (outside Unassigned and the rule cards) to create a rule matching

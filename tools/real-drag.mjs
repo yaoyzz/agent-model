@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// Real browser drag-and-drop check for tools/preview.html (Chrome/Edge via the DevTools protocol).
+//
+//   node tools/real-drag.mjs [path/to/preview.html]
+//
+// jsdom and synthetic events cannot catch drag bugs the browser enforces (a drop whose dropEffect
+// is not in effectAllowed is silently cancelled). This drives a native drag: mouse press on a bot
+// chip, Chrome's own drag session (intercepted to get the real drag data and allowed operations),
+// then dragOver + drop on (1) empty space and (2) a rule card, and reports what the page did.
+
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const page = resolve(process.argv[2] || join(root, 'tools', 'preview.html'))
+const browsers = [
+  process.env.CHROME,
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  '/usr/bin/google-chrome', '/usr/bin/chromium', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+].filter(Boolean)
+const exe = browsers.find(p => existsSync(p))
+if (!exe) { console.error('No Chrome/Edge found (set CHROME=...)'); process.exit(2) }
+
+const profile = mkdtempSync(join(tmpdir(), 'bm-drag-'))
+const port = 9300 + Math.floor(Math.random() * 500)
+const chrome = spawn(exe, ['--headless=new', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
+  '--window-size=1400,900', 'about:blank'], { stdio: 'ignore' })
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+let ws, seq = 0
+const pending = new Map()
+const events = []
+function send(method, params = {}) {
+  const id = ++seq
+  ws.send(JSON.stringify({ id, method, params }))
+  return new Promise((res, rej) => pending.set(id, { res, rej }))
+}
+async function evaluate(expr) {
+  const r = await send('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true })
+  if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails))
+  return r.result.value
+}
+const center = sel => evaluate(`(() => { const e = ${sel}; if (!e) return null; const r = e.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+
+async function nativeDrag(from, to) {
+  events.length = 0
+  await send('Input.setInterceptDrags', { enabled: true })
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y })
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 })
+  for (let i = 1; i <= 6; i++) {
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x + (to.x - from.x) * i / 6, y: from.y + (to.y - from.y) * i / 6, button: 'left', buttons: 1 })
+  }
+  for (let i = 0; i < 40 && !events.find(e => e.method === 'Input.dragIntercepted'); i++) await sleep(25)
+  const hit = events.find(e => e.method === 'Input.dragIntercepted')
+  if (!hit) throw new Error('browser did not start a drag')
+  const data = hit.params.data
+  await send('Input.dispatchDragEvent', { type: 'dragEnter', x: to.x, y: to.y, data })
+  await send('Input.dispatchDragEvent', { type: 'dragOver', x: to.x, y: to.y, data })
+  await send('Input.dispatchDragEvent', { type: 'drop', x: to.x, y: to.y, data })
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 })
+  await send('Input.setInterceptDrags', { enabled: false })
+  await sleep(600)
+  return data.dragOperationsMask
+}
+
+let failed = false
+try {
+  let target
+  for (let i = 0; i < 50 && !target; i++) {
+    await sleep(200)
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+      target = list.find(t => t.type === 'page')
+    } catch (_e) { /* not up yet */ }
+  }
+  ws = new WebSocket(target.webSocketDebuggerUrl)
+  await new Promise(r => ws.addEventListener('open', r, { once: true }))
+  ws.addEventListener('message', m => {
+    const msg = JSON.parse(m.data)
+    if (msg.id && pending.has(msg.id)) { const p = pending.get(msg.id); pending.delete(msg.id); msg.error ? p.rej(new Error(msg.error.message)) : p.res(msg.result) }
+    else if (msg.method) events.push(msg)
+  })
+  await send('Page.enable')
+  await send('Runtime.enable')
+  await send('Page.navigate', { url: pathToFileURL(page).href })
+  let ready = false
+  for (let i = 0; i < 160 && !ready; i++) { await sleep(250); ready = await evaluate("!!document.querySelector('section[aria-label=\"Unassigned bots\"] .bm-chip')") }
+  if (!ready) throw new Error('page did not render (preview loads React from esm.sh; check the network)')
+
+  const unassigned = "document.querySelector('section[aria-label=\"Unassigned bots\"]')"
+  const rulesBefore = await evaluate("document.querySelectorAll('.bm-rules section.bm-card').length")
+  // 1) unassigned bot -> empty space below the rule grid's header (the page header text area)
+  const botA = await evaluate(`${unassigned}.querySelector('.bm-chip .bm-chip-name span').textContent`)
+  const empty = await evaluate("(() => { const r = document.querySelector('.bm-head h1').getBoundingClientRect(); return { x: r.right + 40, y: r.top + r.height / 2 } })()")
+  const mask = await nativeDrag(await center(`${unassigned}.querySelector('.bm-chip')`), empty)
+  const rulesAfter = await evaluate("document.querySelectorAll('.bm-rules section.bm-card').length")
+  const newRule = await evaluate(`[...document.querySelectorAll('.bm-rules section.bm-card')].map(s => s.getAttribute('aria-label')).pop()`)
+  const holds = await evaluate(`[...document.querySelectorAll('.bm-rules section.bm-card')].pop().textContent.includes(${JSON.stringify(botA)})`)
+  const ok1 = rulesAfter === rulesBefore + 1 && /New rule 0/.test(newRule) && holds
+  console.log(`${ok1 ? 'PASS' : 'FAIL'} empty-space drop: ${botA} -> ${newRule || '(no new rule)'} (rules ${rulesBefore} -> ${rulesAfter}, allowed ops mask ${mask})`)
+
+  // 2) unassigned bot -> an existing rule card
+  const botB = await evaluate(`${unassigned}.querySelector('.bm-chip .bm-chip-name span').textContent`)
+  const card = "document.querySelector('.bm-rules section.bm-card')"
+  const cardName = await evaluate(`${card}.getAttribute('aria-label')`)
+  await nativeDrag(await center(`${unassigned}.querySelector('.bm-chip')`), await center(card))
+  const ok2 = await evaluate(`${card}.textContent.includes(${JSON.stringify(botB)})`)
+  console.log(`${ok2 ? 'PASS' : 'FAIL'} rule-card drop: ${botB} -> ${cardName}`)
+  failed = !(ok1 && ok2)
+} catch (e) {
+  console.error('ERROR', e.message)
+  failed = true
+} finally {
+  try { ws && ws.close() } catch (_e) { /* ignore */ }
+  chrome.kill()
+  await sleep(300)
+  try { rmSync(profile, { recursive: true, force: true }) } catch (_e) { /* chrome may still hold files */ }
+}
+process.exit(failed ? 1 : 0)

@@ -544,7 +544,7 @@ def order_providers(rows: list[dict], default_provider: str = "") -> list[dict]:
 
     Each row gets ``signed_in`` (same as ``authenticated``) and ``default`` flags. Duplicate ids are
     dropped. Providers missing from :data:`POPULAR_PROVIDERS` keep Hermes' order after the listed
-    ones; ``custom`` endpoints always come last.
+    ones; ``custom`` endpoints come last within their group.
     """
     rank = {pid: i for i, pid in enumerate(POPULAR_PROVIDERS)}
     seen: set[str] = set()
@@ -561,8 +561,8 @@ def order_providers(rows: list[dict], default_provider: str = "") -> list[dict]:
         i, row = item
         pid = str(row["id"]).lower()
         return (
-            1 if pid.startswith("custom") else 0,     # "custom" last
-            0 if row.get("authenticated") else 1,      # signed in first
+            0 if row.get("authenticated") else 1,      # every signed-in provider first, together
+            1 if pid.startswith("custom") else 0,     # "custom" last within its group
             0 if pid == default_provider else 1,       # the user's main provider leads
             rank.get(pid, len(rank)),                  # popularity
             i,                                         # Hermes' own order as tie-break

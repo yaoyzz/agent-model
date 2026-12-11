@@ -64,7 +64,7 @@
         const drift = b.name === 'reviewer'
         return { ...b, primary_key: k(b.primary), fallback_key: k(b.fallback), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '' }
       }),
-      health, catalog_pending: false
+      health, catalog_pending: false, backend_version: (Page && Page.version) || ''
     })
     const api = async (path, opts = {}) => {
       await new Promise(r => setTimeout(r, 120))

@@ -13,6 +13,7 @@ import { createRequire } from 'node:module'
 import { JSDOM } from 'jsdom'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+const VERSION = /version:\s*"?([^"\n]+)"?/.exec(readFileSync(join(root, 'plugin.yaml'), 'utf8'))[1].trim()
 const require = createRequire(import.meta.url)
 
 // ---- DOM + React -------------------------------------------------------------------------------
@@ -56,7 +57,8 @@ function makeBackend() {
       return { ...b, primary_key: key(b.primary), fallback_key: key(b.fallback), rule_id: rule ? rule.id : null, in_sync: rule ? true : null, config_error: '' }
     }),
     health,
-    catalog_pending: false
+    catalog_pending: false,
+    backend_version: backend.backendVersion
   })
   async function handle(path, opts = {}) {
     const method = opts.method || 'GET'
@@ -86,11 +88,13 @@ function makeBackend() {
       const q = new URLSearchParams(path.split('?')[1] || '')
       const models = { anthropic: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-8'], 'openai-codex': ['gpt-6.2-sol', 'gpt-6-luna'] }[q.get('provider')] || []
       return {
+        // Deliberately in Hermes' raw order (signed-in rows interleaved), like an older backend sends.
         providers: [
-          { id: 'openai-codex', label: 'OpenAI Codex', authenticated: true, signed_in: true, default: true },
-          { id: 'anthropic', label: 'Anthropic', authenticated: true, signed_in: true, default: false },
-          { id: 'openrouter', label: 'OpenRouter', authenticated: false, signed_in: false, default: false },
-          { id: 'custom', label: 'Custom endpoint', authenticated: true, signed_in: true, default: false }
+          { id: 'custom', label: 'Custom endpoint', authenticated: true },
+          { id: 'anthropic', label: 'Anthropic', authenticated: true },
+          { id: 'openrouter', label: 'OpenRouter', authenticated: false },
+          { id: 'openai-codex', label: 'OpenAI Codex', authenticated: true, default: true },
+          { id: 'gemini', label: 'Gemini', authenticated: false }
         ],
         default_provider: 'openai-codex',
         models,
@@ -103,7 +107,7 @@ function makeBackend() {
     }
     throw new Error('404: {"detail":"no route ' + path + '"}')
   }
-  const backend = { calls, handle, slowState: false }
+  const backend = { calls, handle, slowState: false, backendVersion: VERSION }
   return backend
 }
 
@@ -152,8 +156,18 @@ async function exercise(Page, backend) {
   assert.match(warn.textContent, /Retired/)
   assert.match(warn.getAttribute('title'), /Retired by openai-codex/)
   assert.ok(container.textContent.includes('1 rule needs attention'))
-  assert.equal(container.querySelector('h1').textContent, 'Power your agent teams with rule of models')
+  assert.equal(container.querySelector('h1').textContent, 'Configure your agent teams')
+  assert.equal(container.querySelector('.bm-banner--warn'), null, 'no restart banner when versions match')
   assert.ok(!document.getElementById('bot-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
+
+  // An older backend still loaded in the gateway -> restart banner.
+  backend.backendVersion = '0.1.0'
+  await act(async () => { container.querySelector('.bm-refresh').click() })
+  await waitFor(() => container.querySelector('.bm-banner--warn'), 'restart banner')
+  assert.match(container.querySelector('.bm-banner--warn').textContent, /Restart needed.*0\.1\.0/)
+  backend.backendVersion = VERSION
+  await act(async () => { container.querySelector('.bm-refresh').click() })
+  await waitFor(() => !container.querySelector('.bm-banner--warn'), 'banner gone')
 
   // Background polls never touch the Refresh button (it used to flicker "Checking…").
   const refreshBtn = container.querySelector('.bm-refresh')
@@ -209,14 +223,14 @@ async function exercise(Page, backend) {
   const groups = () => [...document.querySelectorAll('.bm-combo-list .bm-combo-group')].map(g => g.textContent)
   const toggle = i => modal.querySelectorAll('.bm-combo-toggle')[i]
   await act(async () => { fire(toggle(0), 'mousedown') })
-  assert.deepEqual(listItems(), ['OpenAI Codex', 'Anthropic', 'OpenRouter', 'Custom endpoint'])
-  assert.deepEqual(groups(), ['Signed in', 'Other providers', 'Custom endpoint'])
+  assert.deepEqual(listItems(), ['OpenAI Codex', 'Anthropic', 'Custom endpoint', 'OpenRouter', 'Gemini'])
+  assert.deepEqual(groups(), ['Signed in', 'Other providers'], 'signed-in providers form one block at the top')
   // Pick Anthropic, reopen: still every provider, not just the selected one.
   await act(async () => { fire(document.querySelectorAll('.bm-combo-list .bm-combo-opt')[1], 'mousedown') })
   assert.equal(inputs[1].value, 'anthropic')
   assert.equal(document.querySelector('.bm-combo-list'), null, 'closed after pick')
   await act(async () => { fire(inputs[1], 'click') })
-  assert.equal(listItems().length, 4, 'reopening shows all providers')
+  assert.equal(listItems().length, 5, 'reopening shows all providers')
   await act(async () => { inputs[1].blur() })
 
   // Model dropdown lists the provider's models (latest first, as served) with tags.

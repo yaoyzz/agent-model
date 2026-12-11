@@ -69,8 +69,9 @@ hermes plugins install https://github.com/<owner>/<repo>.git --enable
 
 Then:
 
-1. **Restart the gateway / dashboard** so the backend (`dashboard/plugin_api.py`) is loaded.
-   The backend only loads when `bot-model` is listed in `plugins.enabled`. `--enable` or
+1. **Restart the gateway / dashboard** so the backend (`dashboard/plugin_api.py`) is loaded. Do
+   this after every update too: the backend is loaded once per process, and the page shows a
+   "Restart needed" banner while it is out of date. The backend only loads when `bot-model` is listed in `plugins.enabled`. `--enable` or
    `hermes plugins enable bot-model` adds it there.
 2. **Hermes Desktop**: open **Capabilities → Plugins** and turn on **bot-model**. Desktop halves
    of plugins are opt-in. Then open **Bot models** from the sidebar, or press ⌘K / Ctrl+K and
@@ -135,6 +136,7 @@ bot-model/
   src/ui.js                     the ONE UI source both bundles are built from
   tools/build.mjs               wraps src/ui.js for each host (no dependencies)
   tools/preview.html            open in a browser to preview the page with mock data
+  tools/real-drag.mjs           native Chrome drag-and-drop check against the preview
   tests/                        Python (core + API) and Node (both bundles in jsdom) tests
 ```
 

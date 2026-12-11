@@ -39,14 +39,37 @@ PLUGIN_ID = "bot-model"
 CATALOG_TTL = 600          # seconds a provider model list is trusted
 CATALOG_WAIT = 20          # max seconds ``?wait=1`` blocks on catalogs
 PROVIDERS_TTL = 600
+CATALOG_FAIL_TTL = 60      # a failed/empty catalog is retried this soon
+
+
+def _read_version() -> str:
+    try:
+        text = (Path(__file__).resolve().parents[1] / "plugin.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        if line.startswith("version:"):
+            return line.split(":", 1)[1].strip().strip("\"'")
+    return ""
+
+
+# Reported in /state so the page can tell when it is newer than the backend still loaded in a
+# long-running gateway/dashboard (the backend only reloads on restart).
+PLUGIN_VERSION = _read_version()
 
 
 def _load_core():
     # The dashboard imports this file by path, so its sibling is not on sys.path.
-    name = "hermes_plugin_bot_model_core"
+    path = Path(__file__).with_name("bot_model_core.py")
+    try:
+        stamp = path.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    # Keyed by mtime so a re-imported (updated) plugin_api never reuses a stale core.
+    name = f"hermes_plugin_bot_model_core_{stamp}"
     if name in sys.modules:
         return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("bot_model_core.py"))
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError("bot-model: bot_model_core.py is missing next to plugin_api.py")
     mod = importlib.util.module_from_spec(spec)
@@ -194,9 +217,26 @@ def _fetch_catalog(provider: str) -> Optional[list[str]]:
         return None
     ids = [str(i) for i in ids or [] if i]
     with _catalog_lock:
-        _catalog_cache[provider.lower()] = (time.time(), ids or None)
+        # Failures are cached briefly only (a 401 in one process must not hide models for 10 min).
+        stamp = time.time() if ids else time.time() - CATALOG_TTL + CATALOG_FAIL_TTL
+        _catalog_cache[provider.lower()] = (stamp, ids or None)
         _catalog_inflight.pop(provider.lower(), None)
     return ids or None
+
+
+def _offline_models(provider: str) -> list[str]:
+    """Model ids known without any network call: Hermes' curated list for the provider, plus
+    models.dev entries. Used for the editor when the live catalog is unavailable (e.g. the
+    provider's API answers 401 from the gateway process) - never for health verdicts."""
+    ids: list[str] = []
+    try:
+        from hermes_cli.models import normalize_provider, static_catalog
+        ids.extend(str(m) for m in static_catalog(normalize_provider(provider)) or [] if m)
+    except Exception as exc:
+        log.debug("bot-model: static catalog for %s failed: %s", provider, exc)
+    md = _md_models(provider)
+    ids.extend(str(m) for m, e in md.items() if not (isinstance(e, dict) and e.get("status") == "deprecated"))
+    return list(dict.fromkeys(ids))
 
 
 def _catalog_future(provider: str) -> Optional[Future]:
@@ -322,6 +362,7 @@ def _state(data: Optional[dict] = None, *, wait: bool = False) -> dict:
         _warm_catalogs(_routes_of(data, bots), CATALOG_WAIT)
     state = core.build_state(data, bots, _read_cfg, _health)
     state["data_dir"] = str(store.data_dir)
+    state["backend_version"] = PLUGIN_VERSION
     with _catalog_lock:
         state["catalog_pending"] = bool(_catalog_inflight)
     return state
@@ -535,6 +576,9 @@ def catalog(provider: str = Query("", description="Also list this provider's mod
             except Exception:
                 pass
         ids = _catalog_cached(provider) or []
+        out["models_source"] = "live" if ids else "offline"
+        if not ids:
+            ids = _offline_models(provider)
         md = _md_models(provider)
         dates, info = {}, {}
         for mid, entry in md.items():

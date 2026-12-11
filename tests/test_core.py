@@ -213,9 +213,10 @@ class OrderingTests(unittest.TestCase):
     def test_signed_in_first_then_popularity_custom_last(self):
         out = core.order_providers(self.ROWS, "openai-codex")
         self.assertEqual([r["id"] for r in out],
-                         ["openai-codex", "anthropic", "nous", "openrouter", "gemini", "fireworks", "zzz-new", "custom"])
+                         ["openai-codex", "anthropic", "nous", "custom", "openrouter", "gemini", "fireworks", "zzz-new"])
         self.assertTrue(out[0]["default"] and out[0]["signed_in"])
-        self.assertFalse(out[3]["signed_in"])
+        self.assertTrue(out[3]["signed_in"])     # custom: last of the signed-in block
+        self.assertFalse(out[4]["signed_in"])
 
     def test_default_provider(self):
         self.assertEqual(core.pick_default_provider(self.ROWS, "anthropic"), "anthropic")
