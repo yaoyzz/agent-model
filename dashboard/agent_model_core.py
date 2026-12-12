@@ -313,9 +313,16 @@ class RuleStore:
         if not isinstance(data, dict):
             data = {}
         rules = [r for r in data.get("rules") or [] if isinstance(r, dict) and r.get("id")]
+        # The first membership owns the bot. Edit/apply must see the same roster as the UI.
+        assigned: set[str] = set()
         for r in rules:
-            r.setdefault("bots", [])
-            r["bots"] = [b for b in r["bots"] if isinstance(b, str)]
+            members = r.get("bots")
+            r["bots"] = []
+            if isinstance(members, list):
+                for bot in members:
+                    if isinstance(bot, str) and bot not in assigned:
+                        assigned.add(bot)
+                        r["bots"].append(bot)
             r["fallbacks"] = rule_fallbacks(r)  # migrate the old single ``fallback`` field
             r.pop("fallback", None)
         return {"version": SCHEMA_VERSION, "rules": rules}

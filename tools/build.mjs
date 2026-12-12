@@ -36,6 +36,7 @@ export default {
   register(ctx) {
     const app = createAgentModelApp({
       React,
+      get storage() { return ctx.storage },
       version: '${version}',
       request: (path, opts) => ctx.rest(path, opts || {})
     })

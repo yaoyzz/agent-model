@@ -1,5 +1,5 @@
 name: agent-model
-version: "0.6.0"
+version: "0.7.0"
 manifest_version: 2
 description: Agent Model - define model rules (a default model plus an ordered fallback chain) once and assign them to your agents by drag and drop, with warnings for outdated or unusable models.
 author: K12

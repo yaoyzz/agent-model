@@ -5,12 +5,16 @@ Network catalogs are stubbed so the test is deterministic and offline.
 """
 
 import importlib.util
+import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,8 +47,12 @@ class ApiTests(unittest.TestCase):
                "fallback_model:\n  provider: openai-codex\n  model: gpt-5.4\n")
         _write(self.home / "profiles" / "beta" / "config.yaml",
                "model:\n  default: gpt-5.4\n  provider: openai-codex\n")
-        self._env = os.environ.get("HERMES_HOME")
-        os.environ["HERMES_HOME"] = str(self.home)
+        # Scratch can be nested inside the native Hermes root. In that case
+        # HERMES_HOME alone resolves back to the real installation on Windows.
+        env = patch.dict(os.environ, HERMES_HOME=str(self.home), LOCALAPPDATA=self.tmp,
+                         USERPROFILE=self.tmp, HOME=self.tmp)
+        env.start()
+        self.addCleanup(env.stop)
         self._reset_hermes_memos()
 
         name = "agent_model_plugin_api_under_test"
@@ -82,10 +90,6 @@ class ApiTests(unittest.TestCase):
             pass
 
     def tearDown(self):
-        if self._env is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = self._env
         self._reset_hermes_memos()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -96,6 +100,245 @@ class ApiTests(unittest.TestCase):
         from hermes_cli.config import read_user_config_raw
         base = self.home if profile == "default" else self.home / "profiles" / profile
         return read_user_config_raw(base / "config.yaml")
+
+    def test_state_includes_ungrouped_profiles_on_partial_discovery(self):
+        from hermes_cli import profiles
+
+        root = self.home / "profiles"
+        _write(root / "solo" / "profile.yaml",
+               "display_name: Unassigned\nui_meta:\n  hermes-bots:\n    title: Solo bot\n")
+        _write(root / "tester" / "config.yaml", "{}")
+        _write(root / ".deleted" / "tester", "deleted\n")
+        _write(root / "ghost" / "logs" / "agent.log", "")
+        _write(root / "bad.name" / "config.yaml", "{}")
+        _write(root / "default" / "profile.yaml", "display_name: Wrong default")
+        res = self.client.post(self.url("/rules/from-bot"), json={"bot": "alpha"})
+        self.assertEqual(res.status_code, 200)
+        alpha = next(p for p in profiles.list_profiles(lazy_skill_count=True) if p.name == "alpha")
+        alpha.bot_title = "Assigned bot"
+        with patch.object(profiles, "list_profiles", return_value=[alpha]):
+            state = self.client.get(self.url("/state")).json()
+        self.assertCountEqual([b["name"] for b in state["bots"]], ["default", "alpha", "beta", "solo"])
+        bots = {b["name"]: b for b in state["bots"]}
+        self.assertEqual(bots["alpha"]["bot_title"], "Assigned bot")
+        self.assertEqual(bots["solo"]["bot_title"], "Solo bot")
+        self.assertEqual(bots["solo"]["display_name"], "Unassigned")
+        self.assertIsNone(bots["solo"]["rule_id"])
+        self.assertIsNone(bots["solo"]["primary"])
+        self.assertFalse((root / "solo" / "config.yaml").exists())
+
+    def test_state_without_profile_helpers_uses_only_live_profile_homes(self):
+        root = self.home / "profiles"
+        _write(root / "solo" / "profile.yaml", "ui_meta: {hermes-bots: {title: Solo}}")
+        _write(root / "tester" / "profile.yaml", "{}")
+        _write(root / ".deleted" / "tester", "incomplete\n")
+        _write(root / "ghost" / "logs" / "log", "")
+        _write(root / ".hidden" / "config.yaml", "{}")
+        _write(root / "bad.name" / "config.yaml", "{}")
+        with patch.dict(sys.modules, {"hermes_cli.profiles": None}):
+            res = self.client.get(self.url("/state"))
+        self.assertEqual(res.status_code, 200)
+        bots = res.json()["bots"]
+        self.assertCountEqual([b["name"] for b in bots], ["default", "alpha", "beta", "solo"])
+        self.assertEqual(next(b["bot_title"] for b in bots if b["name"] == "solo"), "Solo")
+
+    def test_profile_links_cannot_escape_the_root(self):
+        outside = Path(self.tmp) / "outside"
+        _write(outside / "config.yaml", "model: leaked\n")
+        link = self.home / "profiles" / "escape"
+        if os.name == "nt":  # junctions do not need Windows symlink privileges
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        state = self.client.get(self.url("/state")).json()
+        self.assertCountEqual([b["name"] for b in state["bots"]], ["default", "alpha", "beta"])
+        res = self.client.post(self.url("/assign"), json={"bot": "escape", "rule_id": None})
+        self.assertEqual(res.status_code, 404)
+
+    def test_usage_counts_session_input_and_output_by_start_time(self):
+        now = 2_000_000_000.5
+        cutoff = now - 7 * 86400
+        db = self.home / "profiles" / "alpha" / "state.db"
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("""CREATE TABLE sessions(started_at REAL, ended_at REAL,
+                           input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+                           reasoning_tokens INTEGER)""")
+            writer.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)", [
+                (cutoff - 1, now, 8, 2, 0, 0), (cutoff, now, 90, 10, 0, 0),
+                (cutoff + 0.1, None, 5, 2, 1000, 500), (now, None, None, 3, 0, 0),
+            ])
+            writer.commit()  # committed rows still live in the WAL
+            with patch.object(self.api, "time") as clock:
+                clock.time.return_value = now
+                res = self.client.get(self.url("/usage"), params={"bot": "alpha"})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json(), {"last_7_days": 10, "total": 120})
+
+    def test_usage_all_reads_one_live_roster_with_one_cutoff(self):
+        now = 2_000_000_000.5
+        cutoff = now - 7 * 86400
+        root = self.home / "profiles"
+        _write(root / "solo" / "profile.yaml", "display_name: Unassigned\n")
+        _write(root / "beta" / "state.db", "not a database")
+        _write(root / "missing" / "config.yaml", "{}")
+        for home, rows in [(self.home, []), (root / "alpha", [(cutoff, 8, 2), (cutoff + 0.1, 5, 2)]),
+                           (root / "solo", [(cutoff + 0.1, 3, 1)]), (root / "tester", [(now, 99, 1)])]:
+            home.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(home / "state.db")) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("CREATE TABLE sessions(started_at REAL, input_tokens INTEGER, output_tokens INTEGER)")
+                conn.executemany("INSERT INTO sessions VALUES (?, ?, ?)", rows)
+                conn.commit()
+        _write(root / ".deleted" / "tester", "deleted\n")
+        before = set(self.home.rglob("*"))
+        with (patch.object(self.api, "_profile_homes", wraps=self.api._profile_homes) as roster,
+              patch.object(self.api, "time") as clock):
+            clock.time.return_value = now
+            res = self.client.get(self.url("/usage/all"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"usage": {
+            "default": {"last_7_days": 0, "total": 0},
+            "alpha": {"last_7_days": 7, "total": 17},
+            "beta": {"last_7_days": None, "total": None},
+            "missing": {"last_7_days": None, "total": None},
+            "solo": {"last_7_days": 4, "total": 4},
+        }})
+        roster.assert_called_once_with()
+        clock.time.assert_called_once_with()
+        self.assertEqual(set(self.home.rglob("*")), before)
+
+    def test_usage_leaves_idle_wal_database_and_missing_files_untouched(self):
+        db = self.home / "state.db"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE sessions(started_at REAL, input_tokens INTEGER, output_tokens INTEGER)")
+        _write(self.home / "profiles" / "beta" / "state.db", "not a database")
+        _write(self.home / "profiles" / "tester" / "config.yaml", "{}")
+        _write(self.home / "profiles" / ".deleted" / "tester", "deleted\n")
+        _write(self.home / "plugin-data" / "bot-model" / "rules.json", "{}")
+        before = set(self.home.rglob("*"))
+        snapshot = db.read_bytes()
+        self.assertEqual(self.client.get(self.url("/usage?bot=default")).json(), {"last_7_days": 0, "total": 0})
+        for name in ("alpha", "beta"):
+            self.assertEqual(self.client.get(self.url("/usage"), params={"bot": name}).json(),
+                             {"last_7_days": None, "total": None})
+        for name in ("unknown", "Alpha", "../alpha", "tester", ""):
+            self.assertEqual(self.client.get(self.url("/usage"), params={"bot": name}).status_code, 404)
+        self.assertEqual(db.read_bytes(), snapshot)
+        self.assertEqual(set(self.home.rglob("*")), before)
+
+    def test_activity_only_unexpired_turns_without_full_profile_or_catalog_poll(self):
+        from hermes_cli import profiles
+
+        now = 2_000_000_000.5
+        root = self.home / "profiles"
+        _write(root / "solo" / "profile.yaml", "display_name: Other name\n")
+        _write(root / "bad" / "state.db", "broken")
+        _write(root / "missing" / "config.yaml", "{}")
+        for home, times in [(self.home, [now - 1, now]), (root / "alpha", [now + 1, now + 2]),
+                            (root / "beta", []), (root / "solo", [now + 0.1]), (root / "tester", [now + 5])]:
+            home.mkdir(exist_ok=True)
+            with closing(sqlite3.connect(home / "state.db")) as conn:
+                conn.execute("CREATE TABLE session_turn_leases(expires_at REAL)")
+                conn.executemany("INSERT INTO session_turn_leases VALUES (?)", [(t,) for t in times])
+                conn.commit()
+        _write(root / ".deleted" / "tester", "deleted\n")
+        before = set(self.home.rglob("*"))
+        with (patch.object(self.api, "time") as clock,
+              patch.object(profiles, "list_profiles") as listing,
+              patch.object(self.api, "_read_cfg") as config,
+              patch.object(self.api, "_health") as health):
+            clock.time.return_value = now
+            res = self.client.get(self.url("/activity"))
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json(), {"running": ["alpha", "solo"]})
+            clock.time.return_value = now + 2
+            self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": []})
+            listing.assert_not_called()
+            config.assert_not_called()
+            health.assert_not_called()
+        self.assertEqual(set(self.home.rglob("*")), before)
+
+    def test_malformed_counters_and_lease_expiry_do_not_report_usage_or_activity(self):
+        with closing(sqlite3.connect(self.home / "state.db")) as conn:
+            conn.executescript("""
+                CREATE TABLE sessions(started_at REAL, input_tokens INTEGER, output_tokens INTEGER);
+                INSERT INTO sessions VALUES (1, 1.5, 0);
+                CREATE TABLE session_turn_leases(expires_at REAL);
+                INSERT INTO session_turn_leases VALUES ('broken');
+            """)
+        self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": []})
+        usage = self.client.get(self.url("/usage?bot=default")).json()
+        self.assertIsNone(usage["total"])
+
+    def _duplicate_rules(self):
+        path = self.home / "plugin-data" / "agent-model" / "rules.json"
+        _write(path, json.dumps({"rules": [
+            {"id": "first", "name": "First", "bots": ["alpha", "alpha"],
+             "primary": {"provider": "anthropic", "model": "claude-sonnet-5-5"}},
+            {"id": "later", "name": "Later", "bots": ["alpha", "default", "beta", "default", "alpha"],
+             "primary": {"provider": "anthropic", "model": "claude-opus-5-5"}},
+        ]}))
+        return path
+
+    def test_duplicate_memberships_first_win_without_saving_on_read(self):
+        path = self._duplicate_rules()
+        before = path.read_bytes()
+        res = self.client.get(self.url("/state"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(path.read_bytes(), before)
+        state = res.json()
+        self.assertEqual([(r["id"], r["bots"]) for r in state["rules"]],
+                         [("first", ["alpha"]), ("later", ["default", "beta"])])
+        self.assertEqual({b["name"]: b["rule_id"] for b in state["bots"]},
+                         {"alpha": "first", "default": "later", "beta": "later"})
+
+    def test_missing_or_nonlist_memberships_do_not_claim_bots(self):
+        path = self.home / "plugin-data" / "agent-model" / "rules.json"
+        primary = {"provider": "anthropic", "model": "claude-sonnet-5-5"}
+        fields = [{}, {"bots": "alpha"}, {"bots": {"alpha": True}}, {"bots": None},
+                  {"bots": [None, {}, "alpha", 42, "beta", "alpha"]}]
+        rules = [{"id": str(i), "name": str(i), "primary": primary, **field}
+                 for i, field in enumerate(fields)]
+        _write(path, json.dumps({"rules": rules}))
+        before = path.read_bytes()
+        res = self.client.get(self.url("/state"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual([r["bots"] for r in res.json()["rules"]], [[], [], [], [], ["alpha", "beta"]])
+        self.assertEqual(path.read_bytes(), before)
+
+    def _check_losing_rule(self, *, edit):
+        path = self._duplicate_rules()
+        alpha = self.home / "profiles" / "alpha" / "config.yaml"
+        before = alpha.read_bytes()
+        if edit:
+            model = "gpt-6-sol"
+            res = self.client.patch(self.url("/rules/later"), json={
+                "primary": {"provider": "openai-codex", "model": model}})
+        else:
+            model = "claude-opus-5-5"
+            res = self.client.post(self.url("/rules/later/apply"))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(alpha.read_bytes(), before)
+        backups = path.parent / "backups"
+        self.assertFalse((backups / "alpha.jsonl").exists())
+        members = ["default", "beta"]
+        self.assertEqual(res.json()["applied"], [{"bot": b, "changed": True, "error": ""} for b in members])
+        for b in members:
+            self.assertEqual(self.raw(b)["model"]["default"], model)
+            self.assertEqual(len((backups / f"{b}.jsonl").read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual([r["bots"] for r in res.json()["state"]["rules"]], [["alpha"], members])
+        if edit:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual([r["bots"] for r in saved["rules"]], [["alpha"], members])
+
+    def test_edit_losing_rule_only_changes_its_unique_members(self):
+        self._check_losing_rule(edit=True)
+
+    def test_apply_losing_rule_only_changes_its_unique_members(self):
+        self._check_losing_rule(edit=False)
 
     def test_full_flow(self):
         state = self.client.get(self.url("/state?wait=1")).json()
@@ -160,7 +403,6 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.raw("default")["model"]["default"], "gpt-5.4")
 
     def test_rules_imported_from_old_bot_model_dir(self):
-        import json
         old = self.home / "plugin-data" / "bot-model"
         (old / "backups").mkdir(parents=True)
         (old / "rules.json").write_text(json.dumps({"version": 1, "rules": [

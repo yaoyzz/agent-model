@@ -4,7 +4,12 @@
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
-> **New: drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
+> **New in 0.7.0:** Click the chart icon next to **Filter bots** to show or hide token usage. **7d** and **Total** sit to the right of the agent name and model without changing card size. Desktop and the web dashboard each remember your choice on this device.
+> Each agent has its own color. A ring marks a running turn, even when the agent is unassigned.
+>
+> ![Inline token counts on all agent cards (sample data)](docs/screenshots/usage.png)
+
+> **Drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
 > *Unassigned* column and the rule cards, and agent-model creates a rule that matches the bot's
 > current model config (its default model and whole fallback chain) and puts the bot on it. These rules are
 > named **New rule 0**, **New rule 1**, and so on; rename them any time with *Edit*. The bot's
@@ -21,6 +26,12 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 ![preview](docs/screenshots/main.png)
 
 ![rule editor](docs/screenshots/editor.png)
+
+## Activity and usage
+
+- Agents appear even if they have no Hermes group. Those without a model rule appear in **Unassigned**. Search by the bot title shown in Hermes or its profile ID.
+- The page checks for active turns every five seconds. An online gateway alone does not trigger the ring. Reduced-motion settings keep the ring still. Turns without a recorded lease may not appear.
+- The **Token usage** toggle reads each profile’s local `state.db` in one request. Cards use `k` for thousands, `m` for millions and `b` for billions. Hover over a count for the exact numbers. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
 
 ## Features
 
@@ -124,6 +135,9 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
+| GET | `/activity` | `running`: profile IDs with an unexpired turn lease |
+| GET | `/usage/all` | Seven-day and total counts for every live profile, keyed by profile ID under `usage` |
+| GET | `/usage?bot=<profile-id>` | `last_7_days` and `total` token counts; `null` when unavailable |
 | POST | `/rules` | create `{name, primary:{provider,model,base_url?}, fallbacks:[route, ...]}` |
 | PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
 | DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |

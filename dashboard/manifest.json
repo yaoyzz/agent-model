@@ -3,7 +3,7 @@
   "label": "Agent Model",
   "description": "Model rules (default + fallback chain) assigned to agents by drag and drop",
   "icon": "Bot",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "tab": {
     "path": "/agent-model",
     "position": "after:skills"

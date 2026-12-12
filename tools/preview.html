@@ -3,10 +3,12 @@
   Visual preview of the agent-model page with mock data — no Hermes needed.
   Open this file in a browser (React is loaded from esm.sh). Query flags:
     ?theme=light    light palette        ?editor=1   open the rule editor   &dropdown=provider|model  open a dropdown   ?drag=1|drop  drag a bot to empty space
+    ?usage=1        show token counts on all bot cards
 -->
 <html>
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>agent-model preview</title>
   <style>
     html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -57,6 +59,7 @@
       ['default', SOL, null], ['planner', OPUS, SOL], ['reviewer', SONNET, SOL], ['usage-checker', LUNA, SONNET],
       ['dmus', DEP, OLD], ['blocker-resolver', OPUS, null], ['storage-manager', OLD, null], ['cache-refresher', LUNA, null]
     ].map(([name, primary, fallback]) => ({ name, display_name: '', is_default: name === 'default', primary, fallbacks: fallback ? [fallback] : [] }))
+    bots.find(b => b.name === 'blocker-resolver').bot_title = 'Blocker Resolver'
     const state = () => ({
       rules: rules.map(r => ({ ...r, primary_key: k(r.primary), fallback_keys: r.fallbacks.map(k) })),
       bots: bots.map(b => {
@@ -70,6 +73,17 @@
       await new Promise(r => setTimeout(r, 120))
       const body = opts.body ? JSON.parse(opts.body) : undefined
       if (path.startsWith('/state')) return state()
+      if (path === '/activity') return { running: ['blocker-resolver', 'planner'] }
+      if (path === '/usage/all') return { usage: {
+        default: { last_7_days: 84210, total: 1320865 },
+        planner: { last_7_days: 3674548, total: 1154302450 },
+        reviewer: { last_7_days: 903759, total: 42634509 },
+        'usage-checker': { last_7_days: 587, total: 16122 },
+        dmus: { last_7_days: 3200, total: 253005 },
+        'blocker-resolver': { last_7_days: 178638, total: 6827908 },
+        'storage-manager': { last_7_days: null, total: null },
+        'cache-refresher': { last_7_days: 0, total: 204000 }
+      } }
       if (path === '/assign') {
         rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
         const rule = rules.find(r => r.id === body.rule_id)
@@ -108,6 +122,7 @@
     s.src = '../dashboard/dist/index.js'
     s.onload = () => {
       createRoot(document.getElementById('root')).render(React.createElement(Page))
+      if (params.get('usage') === '1') setTimeout(() => document.querySelector('.bm-head-actions .bm-usage[aria-pressed="false"]')?.click(), 600)
       if (params.get('drag')) setTimeout(() => {
         const ev = t => new Event(t, { bubbles: true, cancelable: true })
         const chip = document.querySelector('section[aria-label="Unassigned bots"] .bm-chip')

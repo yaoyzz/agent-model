@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- Include live profiles without a group or model rule. Show each agent once, even if a rule reference is stale, and support searches by Hermes bot title or profile ID.
+- Give each agent a distinct avatar color and mark running turns with an animated ring (static with reduced motion).
+- Add a chart icon beside **Filter bots** that remembers whether to show usage. Seven-day and all-time counts align with the name and model on the right of each card without increasing its height.
+- Add read-only `GET /activity`, `GET /usage/all` and `GET /usage?bot=...` endpoints. Restart the gateway/dashboard after updating.
+
 ## 0.6.0
 
 - **Renamed to Agent Model** (plugin id `agent-model`; repo `yaoyzz/agent-model`). The page, the

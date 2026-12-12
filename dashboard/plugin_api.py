@@ -6,6 +6,9 @@ bots ARE profiles). Assigning a bot to a rule rewrites that profile's ``config.y
 
 Routes
   GET    /state                 rules, bots, model health (``?wait=1`` waits for provider catalogs)
+  GET    /usage                 ``?bot=``: seven-day and all-time session token counts
+  GET    /usage/all             same counts for every live bot, keyed by canonical name
+  GET    /activity              canonical bot ids with unexpired turn leases
   POST   /rules                 create a rule            {name, primary, fallbacks: [route, ...]}
   PATCH  /rules/{id}            edit a rule (re-applied to its bots)
   DELETE /rules/{id}            delete a rule (its bots become unassigned, configs untouched)
@@ -22,12 +25,15 @@ from __future__ import annotations
 import importlib.util
 import logging
 import os
+import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
 
@@ -131,40 +137,97 @@ def _store():
     return core.RuleStore(_data_dir())
 
 
-def _list_bots() -> list[dict]:
+def _linked(path: Path) -> bool:
+    # Windows directory junctions can also point outside a profile.
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _profile_homes() -> tuple[dict[str, Path], bool]:
+    """Name-only index and whether Hermes can safely bulk-read profile metadata."""
+    root = _hermes_root()
+    profiles = root / "profiles"
+    homes = {"default": root}
+    if _linked(profiles):
+        return homes, False
     try:
-        from hermes_cli import profiles as profiles_mod
+        from hermes_cli.profiles import list_profile_names
+        names = list_profile_names()  # live identity markers only, no configs or sections
+    except (ImportError, OSError):
+        # Match Hermes' identity markers and sibling tombstones on older installations.
+        markers = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
         try:
-            infos = profiles_mod.list_profiles(lazy_skill_count=True)
-        except TypeError:  # older signature
-            infos = profiles_mod.list_profiles()
-        out = []
-        for p in infos:
-            out.append({
-                "name": p.name,
-                "display_name": getattr(p, "display_name", "") or "",
-                "description": getattr(p, "description", "") or "",
-                "is_default": bool(getattr(p, "is_default", p.name == "default")),
-                "gateway_running": bool(getattr(p, "gateway_running", False)),
-                "path": str(p.path),
-            })
-        return out
+            names = [d.name for d in sorted(profiles.iterdir()) if d.is_dir()
+                     and not (profiles / ".deleted" / d.name).exists()
+                     and any((d / marker).is_file() for marker in markers)]
+        except OSError:
+            names = []
+    bulk_safe = True
+    for name in names:
+        if name != "default" and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", name):
+            home = profiles / name
+            if _linked(home):
+                bulk_safe = False
+            else:
+                homes[name] = home
+    return homes, bulk_safe
+
+
+def _profile_meta(home: Path) -> dict:
+    if _linked(home / "profile.yaml"):
+        return {}
+    try:
+        from hermes_cli.profiles import read_profile_meta
+        return read_profile_meta(home)
     except ImportError:
         pass
-    root = _hermes_root()
-    out = [{"name": "default", "display_name": "", "description": "", "is_default": True,
-            "gateway_running": False, "path": str(root)}]
-    prof = root / "profiles"
-    if prof.is_dir():
-        for d in sorted(prof.iterdir()):
-            if d.is_dir() and not d.name.startswith(".") and (d / "config.yaml").exists():
-                out.append({"name": d.name, "display_name": "", "description": "", "is_default": False,
-                            "gateway_running": False, "path": str(d)})
+    try:
+        import yaml
+        data = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8-sig")) or {}
+        bots = (data.get("ui_meta") or {}).get("hermes-bots") or {}
+        return {"display_name": data.get("display_name"), "description": data.get("description"),
+                "bot_title": bots.get("title")}
+    except Exception:
+        return {}
+
+
+def _profile_infos(homes: dict[str, Path]) -> dict:
+    if any(_linked(home / file) for home in homes.values() for file in ("profile.yaml", "config.yaml")):
+        return {}
+    try:
+        from hermes_cli.profiles import list_profiles
+        try:
+            rows = list_profiles(lazy_skill_count=True)
+        except TypeError:  # older signature
+            rows = list_profiles()
+        return {p.name: p for p in rows}
+    except Exception as exc:
+        log.debug("agent-model: profile metadata unavailable: %s", exc)
+        return {}
+
+
+def _list_bots() -> list[dict]:
+    homes, bulk_safe = _profile_homes()
+    infos = _profile_infos(homes) if bulk_safe else {}
+    out = []
+    for name, home in homes.items():
+        info = infos.get(name)
+        meta = _profile_meta(home) if info is None else {}
+        out.append({
+            "name": name,
+            **{key: str(getattr(info, key, None) or meta.get(key) or "").strip()
+               for key in ("display_name", "bot_title", "description")},
+            "is_default": name == "default",
+            "gateway_running": bool(getattr(info, "gateway_running", False)),
+            "path": str(home),
+        })
     return out
 
 
 def _config_path(bot: dict) -> Path:
-    return Path(bot["path"]) / "config.yaml"
+    path = Path(bot["path"]) / "config.yaml"
+    if _linked(path):
+        raise ValueError("Refusing to follow linked profile config")
+    return path
 
 
 def _read_cfg(bot: dict) -> dict:
@@ -452,6 +515,70 @@ def get_state(wait: bool = Query(False, description="Wait for provider catalogs 
         return _state(wait=wait)
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+def _state_row(home: Path, query: str, timestamp: float) -> Optional[tuple]:
+    """Read one aggregate without opening a Hermes store (which can migrate a database)."""
+    db = home / "state.db"
+    try:
+        wal, shm = home / "state.db-wal", home / "state.db-shm"
+        if not db.is_file() or any(_linked(p) for p in (db, wal, shm, home / "state.db-journal")):
+            return None
+        # mode=ro alone still creates WAL/SHM files for a closed WAL database.
+        # immutable suppresses that, but ignores committed WAL frames, so never
+        # use it on a live WAL. Skip incomplete sidecars or rollback recovery.
+        uri = db.absolute().as_uri() + "?mode=ro"
+        if (home / "state.db-journal").exists() or wal.is_file() != shm.is_file():
+            return None
+        if not wal.is_file():
+            uri += "&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
+            return conn.execute(query, (timestamp,)).fetchone()
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _profile_usage(home: Path, now: float) -> dict:
+    """Hermes usage totals: input + output, attributed to the start of each session.
+
+    The rolling window is strict, like session_usage_totals. Cache, reasoning and
+    auxiliary call counters are separate metrics and are not added to these totals.
+    """
+    row = _state_row(home, """
+        SELECT COALESCE(SUM(CASE WHEN started_at > ? THEN tokens ELSE 0 END), 0),
+               COALESCE(SUM(tokens), 0)
+        FROM (SELECT started_at, COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) AS tokens
+              FROM sessions)
+    """, now - 7 * 86400)
+    recent, total = row or (None, None)
+    return {"last_7_days": recent if isinstance(recent, int) else None,
+            "total": total if isinstance(total, int) else None}
+
+
+@router.get("/usage")
+def get_usage(bot: str):
+    homes, _ = _profile_homes()
+    if bot not in homes:
+        raise HTTPException(status_code=404, detail="unknown bot")
+    return _profile_usage(homes[bot], time.time())
+
+
+@router.get("/usage/all")
+def get_all_usage():
+    homes, _ = _profile_homes()
+    now = time.time()
+    return {"usage": {name: _profile_usage(home, now) for name, home in homes.items()}}
+
+
+@router.get("/activity")
+def get_activity():
+    """A running turn is an unexpired lease, not a listening gateway."""
+    homes, _ = _profile_homes()
+    now = time.time()
+    # SQLite also sorts malformed text values above every numeric timestamp.
+    query = """SELECT 1 FROM session_turn_leases
+               WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer') LIMIT 1"""
+    return {"running": [name for name, home in homes.items() if _state_row(home, query, now)]}
 
 
 def _fallbacks_of(body: dict) -> Any:
