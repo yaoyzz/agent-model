@@ -6,7 +6,8 @@
 // jsdom and synthetic events cannot catch drag bugs the browser enforces (a drop whose dropEffect
 // is not in effectAllowed is silently cancelled). This drives a native drag: mouse press on a bot
 // chip, Chrome's own drag session (intercepted to get the real drag data and allowed operations),
-// then dragOver + drop on (1) empty space and (2) a rule card, and reports what the page did.
+// then dragOver + drop on (1) empty space and (2) a rule card, and (3) drags a rule card by its
+// blank space onto the next card, and reports what the page did.
 
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -110,7 +111,17 @@ try {
   await nativeDrag(await center(`${unassigned}.querySelector('.bm-chip')`), await center(card))
   const ok2 = await evaluate(`${card}.textContent.includes(${JSON.stringify(botB)})`)
   console.log(`${ok2 ? 'PASS' : 'FAIL'} rule-card drop: ${botB} -> ${cardName}`)
-  failed = !(ok1 && ok2)
+
+  // 3) a rule card dragged by its blank space (below its last row) onto the right half of the next card
+  const order = () => evaluate("[...document.querySelectorAll('.bm-rules section.bm-card')].map(s => s.getAttribute('aria-label'))")
+  const before = await order()
+  const blank = await evaluate("(() => { const r = document.querySelector('.bm-rules section.bm-card').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.bottom - 6 } })()")
+  const right = await evaluate("(() => { const r = document.querySelectorAll('.bm-rules section.bm-card')[1].getBoundingClientRect(); return { x: r.right - 20, y: r.top + 20 } })()")
+  await nativeDrag(blank, right)
+  const after = await order()
+  const ok3 = after[0] === before[1] && after[1] === before[0] && after.length === before.length
+  console.log(`${ok3 ? 'PASS' : 'FAIL'} rule reorder by blank space: ${before.slice(0, 2).join(', ')} -> ${after.slice(0, 2).join(', ')}`)
+  failed = !(ok1 && ok2 && ok3)
 } catch (e) {
   console.error('ERROR', e.message)
   failed = true

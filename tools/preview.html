@@ -73,7 +73,16 @@
       await new Promise(r => setTimeout(r, 120))
       const body = opts.body ? JSON.parse(opts.body) : undefined
       if (path.startsWith('/state')) return state()
-      if (path === '/activity') return { running: ['blocker-resolver', 'planner'] }
+      if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL } }
+      if (path === '/reorder') {
+        rules = body.order.map(id => rules.find(r => r.id === id)).filter(Boolean)
+        return { state: state(), applied: [] }
+      }
+      if (path.startsWith('/check')) {
+        const q = new URLSearchParams(path.split('?')[1] || '')
+        const efforts = q.get('provider') === 'anthropic' ? ['none', 'low', 'medium', 'high', 'max'] : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+        return { route: { provider: q.get('provider'), model: q.get('model') }, health: path.includes('gpt-5.4') ? health[k(OLD)] : ok, efforts }
+      }
       if (path === '/usage/all') return { usage: {
         default: { last_7_days: 84210, total: 1320865 },
         planner: { last_7_days: 3674548, total: 1154302450 },
@@ -111,7 +120,6 @@
           default_provider: 'openai-codex', models, model_info: { 'claude-opus-4-5-20251101': { status: 'deprecated' } }
         }
       }
-      if (path.startsWith('/check')) return { health: path.includes('gpt-5.4') ? health[k(OLD)] : ok }
       return { state: state(), applied: [] }
     }
 

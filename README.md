@@ -6,10 +6,10 @@ A Hermes Agent plugin for managing **which model each bot uses** without editing
 
 > **New in 0.8.0:**
 > - Running agents are listed first, then the busiest agents over the last seven days.
-> - Hover over an agent to see its **7d** and **Total** token counts.
+> - Click the chart icon next to **Filter bots** to show token counts on every agent card (7 days above total). Hover over a card for the labelled, exact counts.
 > - A running agent shows the model it is using right now.
 > - Each rule model can set a **thinking level**.
-> - Drag a rule's grip (⠇) to reorder rules.
+> - Drag a rule card by its blank space to reorder rules.
 >
 > Backups now keep only non-secret routing fields, and config changes write only the keys a rule owns.
 >
@@ -39,15 +39,16 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 - The page checks for active turns every five seconds. An online gateway alone does not trigger the ring. Reduced-motion settings keep the ring still. Turns without a recorded lease may not appear.
 - **Order:** in every rule card and in *Unassigned*, running agents come first, then the rest by seven-day token usage, most first. Agents with equal or unknown counts keep board order.
 - **Current model:** a running agent shows the model its live turn is on, marked with a green dot. This can differ from the rule after a fallback or a session `/model` switch. It is read from the leased conversation in the profile's `state.db`, including continuations after compression, and the latest main-turn model wins. The tooltip lists the running model and the configured default. When no model is recorded yet, the card shows the default.
-- **Token usage** is loaded with the board in one request that reads each profile’s local `state.db`. Each card shows **7d** and **Total** only while you hover over or focus it. Counts use `k` for thousands, `m` for millions, `b` for billions and `t` for trillions; the hover title gives exact numbers. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
+- **Token usage** is loaded with the board in one request that reads each profile’s local `state.db`. The chart icon next to **Filter bots** shows or hides the counts on the cards; desktop and the web dashboard each remember the choice on this device. A card shows two bare numbers, the seven-day count above the total, using `k` for thousands, `m` for millions, `b` for billions and `t` for trillions. Hovering over or focusing the card shows a small panel with the labels and exact numbers. Agents are ranked by usage whether or not the counts are shown. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
 
 ## Features
 
 - **Rules**: a name, a default model (`provider` + `model`) and an ordered chain of fallback
   models of any length (none by default). When a model fails, Hermes tries the next one. Custom
-  endpoints can set a base URL. Drag a rule card's grip (⠇) onto the left or right half of
-  another card to reorder rules, or focus the grip and use the arrow keys.
-- **Thinking level per model**: each model in a rule has a **Thinking** choice: *Default* (keep
+  endpoints can set a base URL. Drag a rule card by its blank space onto the left or right half of
+  another card to reorder rules, or focus the card and use the arrow keys. A drag that starts on a
+  bot moves the bot, not the rule.
+- **Thinking level per model**: each model in a rule has a **Thinking** menu: *Default* (keep
   the agent's own `agent.reasoning_effort`), *Off*, or a level Hermes offers for that model
   (minimal … max/ultra). Hermes keys levels by model, so a rule cannot give one model two levels.
 - **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules

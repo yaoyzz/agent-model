@@ -35,6 +35,7 @@
     // payloads.
     let dragBot = null
     let dragRule = null
+    let selectSeq = 0
     const RULE_MIME = 'application/x-agent-model-rule'
     // Provider -> model ids, filled lazily for the editor's suggestions.
     const modelCache = new Map()
@@ -49,6 +50,25 @@
     // ------------------------------------------------------------------------------------------
     // helpers
     // ------------------------------------------------------------------------------------------
+
+    const usageKey = 'agent-model.showUsage'
+    function readUsagePreference() {
+      try {
+        const saved = env.storage?.get('showUsage', null)
+        if (typeof saved === 'boolean') return saved
+      } catch (_e) { /* fall back to browser storage */ }
+      try { return window.localStorage.getItem(usageKey) === 'true' }
+      catch (_e) { return false }
+    }
+
+    function saveUsagePreference(enabled) {
+      try {
+        const storage = env.storage
+        if (storage) { storage.set('showUsage', enabled); return }
+      } catch (_e) { /* fall back to browser storage */ }
+      try { window.localStorage.setItem(usageKey, String(enabled)) }
+      catch (_e) { /* storage is optional; keep the in-memory toggle working */ }
+    }
 
     function errorText(err) {
       const raw = err && err.message ? String(err.message) : String(err || 'Request failed')
@@ -265,16 +285,143 @@
       return { short: value + units[unit], exact: n.toLocaleString() }
     }
 
-    // Hidden until the chip is hovered or focused (CSS), so the counts never crowd the card.
+    // Two bare numbers on the card (7-day over total); hovering or focusing the card reveals a
+    // labelled card with the exact counts (CSS), so the keywords never crowd the card.
     function TokenUsage({ bot, usage }) {
       const counts = usage?.counts?.[bot.name]
       const loading = { short: '\u2026', exact: 'Loading' }
       const failed = { short: '\u2014', exact: 'Unavailable' }
       const recent = usage ? (usage.error ? failed : tokenCount(counts?.last_7_days)) : loading
       const total = usage ? (usage.error ? failed : tokenCount(counts?.total)) : loading
-      const title = 'Token usage for ' + botIdentity(bot) + '\nLast 7 days (by session start): ' + recent.exact + '\nTotal: ' + total.exact
-      return h('div', { className: 'bm-chip-usage', role: 'group', title, 'aria-label': title },
-        h('span', null, '7d ' + recent.short), h('span', null, 'Total ' + total.short))
+      const label = 'Token usage for ' + botIdentity(bot) + ': last 7 days ' + recent.exact + ', total ' + total.exact
+      return h('div', { className: 'bm-chip-usage', role: 'group', 'aria-label': label },
+        h('span', { className: 'bm-usage-num' }, recent.short),
+        h('span', { className: 'bm-usage-num bm-usage-num--total' }, total.short),
+        h('div', { className: 'bm-usage-detail', 'aria-hidden': true },
+          h('div', { className: 'bm-usage-detail-head' }, 'Token usage'),
+          h('div', { className: 'bm-usage-detail-row' }, h('span', null, 'Last 7 days'), h('b', null, recent.exact)),
+          h('div', { className: 'bm-usage-detail-row' }, h('span', null, 'Total'), h('b', null, total.exact)),
+          h('div', { className: 'bm-usage-detail-note' }, 'Input + output tokens; 7 days by session start')))
+    }
+
+    // Themed single-choice menu (a button + listbox). Native <select> popups use OS colours the
+    // page cannot style, so this matches the provider/model lists instead. The list is fixed-
+    // positioned (modals and cards cannot clip it) and measured against its real containing block.
+    function Select(props) {
+      const { value, options, onChange, label, title, disabled, className, buttonClass, children, minWidth, alignRight } = props
+      const [open, setOpen] = useState(false)
+      const [active, setActive] = useState(-1)
+      const btn = useRef(null)
+      const list = useRef(null)
+      const id = useRef(null)
+      if (!id.current) id.current = 'bm-select-' + (++selectSeq)
+      const current = options.findIndex(o => o.value === value)
+      const useLayout = React.useLayoutEffect || useEffect
+      useLayout(() => {
+        const el = list.current
+        if (!open || !el || !btn.current) return
+        const r = btn.current.getBoundingClientRect()
+        const vw = window.innerWidth || 1024
+        const vh = window.innerHeight || 768
+        const width = Math.min(Math.max(r.width, minWidth || 160), vw - 16)
+        const below = vh - r.bottom - 8
+        const up = below < 160 && r.top > below
+        el.style.width = width + 'px'
+        el.style.maxHeight = Math.max(100, Math.min(300, (up ? r.top : below) - 8)) + 'px'
+        el.style.left = '0px'
+        el.style.top = '0px'
+        const origin = el.getBoundingClientRect()
+        const left = Math.max(8, Math.min(alignRight ? r.right - width : r.left, vw - width - 8))
+        const top = up ? r.top - 4 - origin.height : r.bottom + 4
+        el.style.left = (left - origin.left) + 'px'
+        el.style.top = (top - origin.top) + 'px'
+        el.style.visibility = 'visible'
+      })
+      useEffect(() => {
+        if (!open) return
+        // Close rather than drift when anything outside the list scrolls or the window resizes.
+        const close = e => { if (!(list.current && e && e.target instanceof Node && list.current.contains(e.target))) setOpen(false) }
+        window.addEventListener('scroll', close, true)
+        window.addEventListener('resize', close)
+        return () => { window.removeEventListener('scroll', close, true); window.removeEventListener('resize', close) }
+      }, [open])
+      useEffect(() => {
+        if (!open || !list.current || active < 0) return
+        const el = list.current.querySelector('[data-index="' + active + '"]')
+        if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' })
+      }, [open, active])
+      const show = () => { setActive(current >= 0 ? current : 0); setOpen(true) }
+      const pick = o => {
+        setOpen(false)
+        if (o.value !== value) onChange(o.value)
+      }
+      const onKey = e => {
+        const n = options.length
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          e.stopPropagation()
+          if (!open) { show(); return }
+          if (n) setActive(a => e.key === 'ArrowDown' ? (a + 1) % n : (a - 1 + n) % n)
+        } else if (e.key === 'Home' || e.key === 'End') {
+          if (!open) return
+          e.preventDefault()
+          setActive(e.key === 'Home' ? 0 : n - 1)
+        } else if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          e.stopPropagation()
+          if (!open) show()
+          else if (options[active]) pick(options[active])
+        } else if (e.key === 'Escape' && open) {
+          e.preventDefault()
+          e.stopPropagation()
+          setOpen(false)
+        } else if (e.key === 'Tab' && open) {
+          setOpen(false)
+        }
+      }
+      return h('span', { className: cx('bm-select', className) },
+        h('button', {
+          ref: btn,
+          type: 'button',
+          className: cx('bm-select-btn', buttonClass),
+          disabled,
+          title,
+          draggable: false,
+          'aria-label': label,
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open,
+          'aria-controls': open ? id.current : undefined,
+          'aria-activedescendant': open && active >= 0 ? id.current + '-' + active : undefined,
+          onClick: () => { if (open) setOpen(false); else show() },
+          onKeyDown: onKey,
+          onBlur: () => setOpen(false),
+          onMouseDown: e => e.stopPropagation()
+        }, children),
+        open ? h('div', {
+          ref: list,
+          id: id.current,
+          className: 'bm-combo-list bm-select-list',
+          role: 'listbox',
+          'aria-label': label,
+          // An empty title stops the bot card's tooltip from covering the options.
+          title: '',
+          style: { visibility: 'hidden' },
+          // Keep focus on the button (it closes the list on blur) and never start a card drag.
+          onMouseDown: e => { e.preventDefault(); e.stopPropagation() },
+          onDragStart: e => { e.preventDefault(); e.stopPropagation() }
+        }, options.map((o, i) => h('div', {
+          key: o.value,
+          id: id.current + '-' + i,
+          'data-index': i,
+          'data-value': o.value,
+          role: 'option',
+          'aria-selected': o.value === value,
+          className: cx('bm-combo-opt', i === active && 'bm-combo-opt--active', o.value === value && 'bm-combo-opt--current'),
+          onMouseDown: e => { e.preventDefault(); e.stopPropagation(); pick(o) },
+          onMouseEnter: () => setActive(i)
+        },
+        h('span', { className: 'bm-combo-main bm-ellipsis' }, o.label || o.value),
+        o.hint ? h('span', { className: 'bm-combo-hint' }, o.hint) : null))) : null)
     }
 
     function BotChip(props) {
@@ -292,7 +439,7 @@
       const chain = fallbacksOf(bot)
       const fb = chain.length ? chain.map((r, i) => 'Fallback ' + (i + 1) + ': ' + routeText(r)).join('\n') : 'No fallback'
       return h('div', {
-        className: cx('bm-chip', dragging && 'bm-chip--dragging', props.busy && 'bm-chip--busy'),
+        className: cx('bm-chip', props.showUsage && 'bm-chip--usage', dragging && 'bm-chip--dragging', props.busy && 'bm-chip--busy'),
         draggable: !props.busy,
         title: botIdentity(bot) +
           (live ? '\nRunning now: ' + provider + model + '\nDefault: ' + configured : '\nModel: ' + configured) +
@@ -329,20 +476,19 @@
         title: 'Out of sync: this bot\u2019s config no longer matches the rule (changed elsewhere). Use \u201CApply\u201D on the rule to re-sync.'
       }, '\u21BB') : null,
       bot.config_error ? h('span', { className: 'bm-warn bm-warn--error bm-warn--compact', title: 'Config unreadable: ' + bot.config_error }, '!') : null,
-      h(TokenUsage, { bot, usage: props.usage }),
-      h('span', { className: 'bm-move-wrap' },
-      h('span', { 'aria-hidden': true }, '\u25BE'),
-      h('select', {
-        className: 'bm-move',
+      props.showUsage ? h(TokenUsage, { bot, usage: props.usage }) : null,
+      h(Select, {
+        className: 'bm-move-wrap',
+        buttonClass: 'bm-move',
         value: bot.rule_id || '',
+        options: [{ value: '', label: 'Unassigned' }].concat(rules.map(r => ({ value: r.id, label: r.name }))),
         disabled: props.busy,
         title: 'Move to rule',
-        'aria-label': 'Move ' + botIdentity(bot) + ' to rule',
-        onChange: e => props.onMove(bot.name, e.target.value || null),
-        onMouseDown: e => e.stopPropagation()
-      },
-      h('option', { value: '' }, 'Unassigned'),
-      rules.map(r => h('option', { key: r.id, value: r.id }, r.name)))))
+        label: 'Move ' + botIdentity(bot) + ' to rule',
+        minWidth: 180,
+        alignRight: true,
+        onChange: v => props.onMove(bot.name, v || null)
+      }, h('span', { 'aria-hidden': true }, '\u25BE')))
     }
 
     function useDropZone(onDropBot) {
@@ -431,27 +577,30 @@
           if (id !== rule.id) props.onReorder(id, rule.id, after)
         }
       }
-      const grip = {
-        className: 'bm-grip',
+      // The card itself is the drag handle: a drag that starts on its blank space (or its text)
+      // reorders rules; a drag that starts on a bot chip moves that bot instead.
+      const cardDrag = {
         draggable: !busy,
-        role: 'button',
-        tabIndex: busy ? -1 : 0,
-        title: 'Drag to reorder (or focus and use the arrow keys)',
-        'aria-label': 'Reorder rule ' + rule.name,
+        tabIndex: 0,
+        'aria-roledescription': 'reorderable rule',
+        'aria-keyshortcuts': 'ArrowLeft ArrowRight',
         onDragStart: e => {
-          e.stopPropagation()
+          if (e.target !== e.currentTarget) return
           dragBot = null
           dragRule = rule.id
           setLifted(true)
           try {
             e.dataTransfer.setData(RULE_MIME, rule.id)
             e.dataTransfer.effectAllowed = 'move'
-            const cardEl = e.currentTarget.closest('.bm-card')
-            if (cardEl && e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(cardEl, 24, 16)
           } catch (_e) { /* some hosts restrict dataTransfer */ }
         },
-        onDragEnd: () => { dragRule = null; setLifted(false) },
+        onDragEnd: e => {
+          if (e.target !== e.currentTarget) return
+          dragRule = null
+          setLifted(false)
+        },
         onKeyDown: e => {
+          if (e.target !== e.currentTarget) return
           const d = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : (e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : 0)
           if (!d || busy) return
           e.preventDefault()
@@ -462,10 +611,9 @@
         className: cx('bm-card', 'bm-zone', over && 'bm-zone--over', bad && 'bm-card--bad', lifted && 'bm-card--lifted',
           slot && 'bm-card--slot-' + slot),
         'aria-label': 'Rule ' + rule.name
-      }, handlers),
+      }, handlers, cardDrag),
       h('div', { className: 'bm-card-head' },
         h('div', { className: 'bm-card-title' },
-          h('span', grip, '\u2807'),
           h('span', { className: 'bm-ellipsis' }, rule.name),
           h('span', { className: 'bm-count' }, members.length)),
         h('div', { className: 'bm-card-tools' },
@@ -774,16 +922,19 @@
               emptyText: !value.provider ? 'Choose a provider first' : (custom ? 'Type the model id your endpoint serves' : 'No model list for this provider \u2014 type a model id'),
               onChange: v => set({ model: v })
             })),
-          h('label', { className: 'bm-field bm-field--effort' },
+          h('div', { className: 'bm-field bm-field--effort' },
             h('span', null, 'Thinking'),
-            h('select', {
-              className: 'bm-input bm-effort-select', value: value.reasoning_effort || '',
+            h(Select, {
+              className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
+              value: value.reasoning_effort || '',
+              options: [{ value: '', label: 'Default', hint: 'bot setting' }].concat(levels.map(l => ({ value: l, label: EFFORT_LABEL[l] || l }))),
               title: 'Thinking level for this model. Default keeps the bot\u2019s own setting.',
-              'aria-label': 'Thinking level',
-              onChange: e => set({ reasoning_effort: e.target.value })
+              label: 'Thinking level',
+              minWidth: 150,
+              onChange: v => set({ reasoning_effort: v })
             },
-            h('option', { value: '' }, 'Default'),
-            levels.map(l => h('option', { key: l, value: l }, EFFORT_LABEL[l] || l))))),
+            h('span', { className: 'bm-ellipsis' }, value.reasoning_effort ? (EFFORT_LABEL[value.reasoning_effort] || value.reasoning_effort) : 'Default'),
+            h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')))),
         showUrl
           ? h('label', { className: 'bm-field' },
               h('span', null, 'Base URL (custom endpoints only)'),
@@ -956,7 +1107,13 @@
       const [editor, setEditor] = useState(null)
       const [confirm, setConfirm] = useState(null)
       // Each board refresh bumps this; a newer request retires the previous effect's response.
+      // Counts are always loaded (they order the agents); the toggle only shows them on the cards.
       const [usageRequest, setUsageRequest] = useState(1)
+      const [showUsage, setShowUsage] = useState(readUsagePreference)
+      const toggleUsage = () => {
+        setShowUsage(!showUsage)
+        saveUsagePreference(!showUsage)
+      }
       const [usage, setUsage] = useState(null)
       const [filter, setFilter] = useState('')
       const [toasts, toast, dismiss] = useToasts()
@@ -1149,7 +1306,7 @@
         body = h('div', { className: 'bm-muted bm-loading' }, 'Loading bots\u2026')
       } else {
         const renderChip = (bot, rule) => h(BotChip, {
-          key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, usage
+          key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, showUsage, usage
         })
         const rank = list => rankBots(list, usage)
         body = h('div', { className: 'bm-body' },
@@ -1178,6 +1335,11 @@
               h('span', { className: 'bm-warn-icon' }, '\u26A0'), h('span', { className: 'bm-warn-text' }, view.warnings + (view.warnings === 1 ? ' rule needs' : ' rules need') + ' attention')) : null,
             h('input', { className: 'bm-input bm-search', type: 'search', placeholder: 'Filter bots\u2026', value: filter, onChange: e => setFilter(e.target.value), 'aria-label': 'Filter bots' }),
             h(Btn, {
+              className: 'bm-usage', 'aria-pressed': showUsage, onClick: toggleUsage,
+              title: 'Token usage', 'aria-label': 'Token usage'
+            }, h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true },
+              h('path', { d: 'M3 13V9 M8 13V3 M13 13V6', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round' }))),
+            h(Btn, {
               variant: 'ghost', className: 'bm-refresh', 'aria-busy': refreshing,
               onClick: () => { if (!refreshing) refresh(true) },
               title: refreshing ? 'Checking models\u2026' : 'Reload bots and re-check models'
@@ -1187,8 +1349,8 @@
           h('p', { className: 'bm-muted bm-desc' },
             'Drag a bot onto a rule to apply its models. ',
             h('strong', { className: 'bm-tip' }, 'Tip:'), ' drag a bot onto empty space to copy its models into a new rule. ',
-            'Drag a rule\u2019s grip to reorder rules. Running bots come first, then the busiest over 7 days; a ring marks a running bot and shows the model it is on now. Hover a bot for its 7-day and total token usage.')),
-        usage?.error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, 'Could not load token usage: ' + usage.error) : null,
+            'Drag a rule card by its blank space to reorder rules. Running bots come first, then the busiest over 7 days; a ring marks a running bot and shows the model it is on now. Toggle the Token usage chart to show counts on each card; hover a card for details.')),
+        showUsage && usage?.error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, 'Could not load token usage: ' + usage.error) : null,
         state && loadError ? h('div', { className: 'bm-banner bm-banner--error' }, 'Refresh failed: ' + loadError) : null,
         state && env.version && state.backend_version !== env.version
           ? h('div', { className: 'bm-banner bm-banner--warn' },
@@ -1266,9 +1428,9 @@
   .bm-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
   .bm-input.bm-search { width: 200px; }
   @container (max-width: 490px) {
-    /* Keep the filter and refresh together even with a model warning. */
+    /* Keep the filter and usage toggle together even with a model warning. */
     .bm-head-actions > .bm-warn { flex-basis: 100%; justify-content: flex-end; }
-    .bm-input.bm-search { width: min(200px, 100%); }
+    .bm-input.bm-search { width: min(200px, calc(100% - 34px)); }
   }
   .bm-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
   @container (min-width: 700px) {
@@ -1324,34 +1486,54 @@
   .bm-chip-sub { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--bm-muted); min-width: 0; }
   .bm-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--bm-border); color: var(--bm-muted); font-weight: 400; }
   .bm-drift { color: var(--bm-warn-c); font-size: 15px; cursor: help; flex-shrink: 0; }
-  /* Token counts stay out of the layout; hovering (or focusing) a bot reveals them over its right edge. */
+  .bm-chip--usage { gap: 5px; }
+  .bm-chip--usage .bm-chip-main { container-type: inline-size; }
+  .bm-chip--usage .bm-tag { max-width: 50%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  @container (max-width: 155px) {
+    /* Keep the model visible ahead of its provider, which is also in the chip tooltip. */
+    .bm-chip--usage .bm-chip-provider { display: none; }
+  }
+  /* Bare numbers on the card (7 days over total); the labelled detail appears on hover/focus. */
   .bm-chip-usage {
-    position: absolute; right: 40px; top: 50%; transform: translateY(-50%); z-index: 2;
-    display: flex; flex-direction: column; justify-content: space-between; height: 26px; padding: 2px 7px;
-    border: 1px solid var(--bm-border); border-radius: 6px; background: var(--bm-elev);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
+    position: relative; display: flex; flex-direction: column; justify-content: space-between; flex: none; height: 26px;
     text-align: right; white-space: nowrap; font-size: 10px; line-height: 13px; font-variant-numeric: tabular-nums;
     color: color-mix(in srgb, var(--bm-fg) 75%, var(--bm-muted));
-    opacity: 0; pointer-events: none; transition: opacity .12s ease;
   }
-  .bm-chip:hover .bm-chip-usage, .bm-chip:focus-within .bm-chip-usage { opacity: 1; }
-  .bm-chip--dragging .bm-chip-usage { opacity: 0; }
+  .bm-usage-num--total { color: var(--bm-muted); }
+  .bm-usage-detail {
+    position: absolute; right: -4px; top: calc(100% + 8px); z-index: 20; min-width: 190px; padding: 7px 9px;
+    border: 1px solid var(--bm-border); border-radius: 8px; background: var(--bm-elev); color: var(--bm-fg);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .25); text-align: left; font-size: 11px; line-height: 16px;
+    opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .12s ease;
+  }
+  .bm-chip:hover .bm-usage-detail, .bm-chip:focus-within .bm-usage-detail { opacity: 1; visibility: visible; }
+  .bm-chip--dragging .bm-usage-detail, .bm-chip:has(.bm-select-btn[aria-expanded="true"]) .bm-usage-detail { opacity: 0; visibility: hidden; }
+  .bm-usage-detail-head { font-weight: 600; margin-bottom: 2px; }
+  .bm-usage-detail-row { display: flex; justify-content: space-between; gap: 14px; }
+  .bm-usage-detail-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bm-usage-detail-note { margin-top: 3px; color: var(--bm-muted); font-size: 10px; line-height: 13px; }
   .bm-chip-sub--live { color: color-mix(in srgb, var(--bm-ok-c, #2da44e) 70%, var(--bm-fg)); }
   .bm-live-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--bm-ok-c, #2da44e); }
   .bm-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .bm-effort { flex: none; font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid color-mix(in srgb, var(--bm-accent) 45%, var(--bm-border)); color: var(--bm-accent); white-space: nowrap; }
-  .bm-grip { flex: none; display: inline-grid; place-items: center; width: 16px; height: 22px; margin-left: -4px; border-radius: 4px; color: var(--bm-muted); cursor: grab; font-size: 14px; line-height: 1; user-select: none; }
-  .bm-grip:hover { background: var(--bm-hover); color: var(--bm-fg); }
-  .bm-grip:active { cursor: grabbing; }
-  .bm-grip:focus-visible { outline: 2px solid var(--bm-accent); outline-offset: 1px; }
+  .bm-rules > .bm-card[draggable="true"] { cursor: grab; }
+  .bm-rules > .bm-card[draggable="true"]:active { cursor: grabbing; }
+  .bm-rules > .bm-card:focus-visible { outline: 2px solid var(--bm-accent); outline-offset: 2px; }
   .bm-card--lifted { opacity: .5; }
   .bm-card--slot-before { box-shadow: -3px 0 0 0 var(--bm-accent); }
   .bm-card--slot-after { box-shadow: 3px 0 0 0 var(--bm-accent); }
   .bm-field--effort { flex: 0 0 112px; }
+  .bm-select { position: relative; display: inline-flex; min-width: 0; }
+  .bm-effort-wrap { display: flex; width: 100%; }
+  .bm-select-btn { font: inherit; }
+  .bm-input.bm-effort-select { font-weight: 400; display: flex; align-items: center; justify-content: space-between; gap: 4px; text-align: left; cursor: pointer; }
+  .bm-select-caret { flex: none; color: var(--bm-muted); font-size: 11px; }
+  .bm-select-list { min-width: 0; }
   .bm-move-wrap { position: relative; display: grid; place-items: center; flex: 0 0 26px; height: 26px; padding: 0; border: 1px solid var(--bm-border); border-radius: 6px; }
   .bm-move-wrap:hover { background: var(--bm-hover); }
-  .bm-move-wrap:focus-within { outline: 2px solid var(--bm-accent); outline-offset: 1px; }
-  .bm-move { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; color-scheme: inherit; cursor: pointer; }
+  .bm-usage:focus-visible, .bm-move-wrap:focus-within { outline: 2px solid var(--bm-accent); outline-offset: 1px; }
+  .bm-move { position: absolute; inset: 0; display: grid; place-items: center; width: 100%; height: 100%; padding: 0; border: 0; border-radius: inherit; background: transparent; color: inherit; cursor: pointer; }
+  .bm-move:focus-visible { outline: none; }
   .bm-card--new { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 150px; border: 1px dashed var(--bm-border); border-radius: 10px; background: transparent; color: var(--bm-fg); cursor: pointer; font: inherit; }
   .bm-card--new:hover, .bm-card--drop { border-color: var(--bm-accent); background: var(--bm-hover); }
   .bm-card--drop { border-style: solid; box-shadow: 0 0 0 2px color-mix(in srgb, var(--bm-accent) 35%, transparent); }
@@ -1368,6 +1550,8 @@
   .bm-btn:hover:not(:disabled) { background: var(--bm-hover); }
   .bm-btn:disabled { opacity: .5; cursor: default; }
   .bm-btn--ghost { border-color: transparent; }
+  .bm-btn.bm-usage { width: 26px; height: 26px; padding: 0; justify-content: center; }
+  .bm-usage[aria-pressed="true"] { background: color-mix(in srgb, var(--bm-accent) 15%, transparent); border-color: var(--bm-accent); color: var(--bm-accent); }
   .bm-btn--primary { background: var(--bm-accent); border-color: var(--bm-accent); color: var(--ui-text-on-accent, var(--color-primary-foreground, #fff)); }
   .bm-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--bm-accent) 85%, var(--bm-fg)); }
   .bm-btn--danger { background: var(--bm-err-c); border-color: var(--bm-err-c); color: #fff; }
