@@ -36,6 +36,7 @@
     let dragBot = null
     let dragRule = null
     let selectSeq = 0
+    const ROUTE_MIME = 'application/x-agent-model-route'
     const RULE_MIME = 'application/x-agent-model-rule'
     // Provider -> model ids, filled lazily for the editor's suggestions.
     const modelCache = new Map()
@@ -957,9 +958,14 @@
     function RuleEditor(props) {
       const rule = props.rule
       const [name, setName] = useState(rule ? rule.name : '')
-      const [primary, setPrimary] = useState(rule ? Object.assign(emptyRoute(), rule.primary) : emptyRoute())
-      // New rules start with NO fallback; "+ Add fallback model" appends to the chain.
-      const [fallbacks, setFallbacks] = useState(() => fallbacksOf(rule).map(editableRoute))
+      // One ordered chain: item 0 is the default model, the rest are fallbacks in the order Hermes
+      // tries them. Dragging a model (or its arrow buttons) moves it anywhere in the chain, so it can
+      // become the default. New rules start with NO fallback; "+ Add fallback model" appends.
+      const [chain, setChain] = useState(() => [editableRoute(rule ? rule.primary : null)].concat(fallbacksOf(rule).map(editableRoute)))
+      const primary = chain[0]
+      const fallbacks = chain.slice(1)
+      const dragKey = useRef(null)
+      const [dropAt, setDropAt] = useState(null)  // {k, after} while a model is dragged over another
       const [providers, setProviders] = useState(providerCache ? providerCache.providers : [])
       const [saving, setSaving] = useState(false)
       const [err, setErr] = useState('')
@@ -968,19 +974,98 @@
       // unless the user already typed something).
       const applyDefault = useCallback(def => {
         if (rule || !def) return
-        setPrimary(r => r.provider ? r : Object.assign({}, r, { provider: def }))
+        setChain(list => list[0].provider ? list : [Object.assign({}, list[0], { provider: def })].concat(list.slice(1)))
       }, [rule])
 
-      const addFallback = () => setFallbacks(list => list.concat([editableRoute({ provider: (providerCache && providerCache.defaultProvider) || '' })]))
-      const setFallbackAt = (i, r) => setFallbacks(list => list.map((x, j) => j === i ? r : x))
-      const removeFallback = i => setFallbacks(list => list.filter((_x, j) => j !== i))
-      const moveFallback = (i, d) => setFallbacks(list => {
+      // Indexes below are chain positions (0 = default).
+      const addFallback = () => setChain(list => list.concat([editableRoute({ provider: (providerCache && providerCache.defaultProvider) || '' })]))
+      const setAt = (i, r) => setChain(list => list.map((x, j) => j === i ? r : x))
+      const removeAt = i => setChain(list => list.length > 1 ? list.filter((_x, j) => j !== i) : list)
+      const moveAt = (i, d) => setChain(list => {
         const j = i + d
         if (j < 0 || j >= list.length) return list
         const next = list.slice()
         const t = next[i]; next[i] = next[j]; next[j] = t
         return next
       })
+      const moveKey = (k, targetK, after) => setChain(list => {
+        const item = list.find(x => x._k === k)
+        if (!item || k === targetK) return list
+        const rest = list.filter(x => x._k !== k)
+        const at = targetK == null ? rest.length : rest.findIndex(x => x._k === targetK) + (after ? 1 : 0)
+        if (at < 0) return list
+        return rest.slice(0, at).concat([item], rest.slice(at))
+      })
+
+      // A model block is dragged by its blank space or title; drags never start on a field, button
+      // or open list, so text selection and pickers keep working.
+      const interactive = el => el && el.closest && el.closest('input, textarea, select, button, a, [role="listbox"], .bm-combo-list')
+      const endDrag = () => { dragKey.current = null; setDropAt(null) }
+      const routeDrag = r => ({
+        'data-route': r._k,
+        onMouseDown: e => { e.currentTarget.draggable = !interactive(e.target) && chain.length > 1 },
+        onMouseUp: e => { e.currentTarget.draggable = false },
+        onDragStart: e => {
+          if (e.target !== e.currentTarget) return
+          e.stopPropagation()
+          dragKey.current = r._k
+          try {
+            e.dataTransfer.setData(ROUTE_MIME, r._k)
+            e.dataTransfer.effectAllowed = 'move'
+          } catch (_e) { /* some hosts restrict dataTransfer */ }
+        },
+        onDragEnd: e => { e.currentTarget.draggable = false; endDrag() },
+        onDragOver: e => {
+          if (!dragKey.current) return
+          e.preventDefault()
+          e.stopPropagation()
+          try { e.dataTransfer.dropEffect = 'move' } catch (_e) { /* ignore */ }
+          const box = e.currentTarget.getBoundingClientRect()
+          const after = box.height ? e.clientY > box.top + box.height / 2 : true
+          if (!dropAt || dropAt.k !== r._k || dropAt.after !== after) setDropAt({ k: r._k, after })
+        },
+        onDragLeave: e => { if (!e.currentTarget.contains(e.relatedTarget) && dropAt && dropAt.k === r._k) setDropAt(null) },
+        onDrop: e => {
+          if (!dragKey.current) return
+          e.preventDefault()
+          e.stopPropagation()
+          const box = e.currentTarget.getBoundingClientRect()
+          const after = box.height ? e.clientY > box.top + box.height / 2 : true
+          moveKey(dragKey.current, r._k, after)
+          endDrag()
+        }
+      })
+      // Dropping on the fallback section outside any model appends to the end of the chain (this
+      // is how the default becomes the only fallback's successor when the list is short).
+      const sectionDrop = {
+        onDragOver: e => {
+          if (!dragKey.current) return
+          e.preventDefault()
+          try { e.dataTransfer.dropEffect = 'move' } catch (_e) { /* ignore */ }
+          if (!dropAt || dropAt.k !== '__end') setDropAt({ k: '__end', after: true })
+        },
+        onDragLeave: e => { if (!e.currentTarget.contains(e.relatedTarget) && dropAt && dropAt.k === '__end') setDropAt(null) },
+        onDrop: e => {
+          if (!dragKey.current) return
+          e.preventDefault()
+          moveKey(dragKey.current, null, true)
+          endDrag()
+        }
+      }
+      const slotClass = r => cx('bm-route-item', chain.length > 1 && 'bm-route-item--movable', dragKey.current === r._k && 'bm-route-item--lifted',
+        dropAt && dropAt.k === r._k && (dropAt.after ? 'bm-route-item--after' : 'bm-route-item--before'))
+      const routeItem = (r, i) => {
+        const title = i ? 'Fallback ' + i : 'Default model'
+        return h('div', Object.assign({ key: r._k, className: cx(i ? 'bm-fb' : 'bm-route-item--default', slotClass(r)), 'aria-label': title }, routeDrag(r)),
+          h('div', { className: 'bm-fb-head' },
+            h('span', { className: 'bm-fb-title' }, title),
+            chain.length > 1 ? tools(i) : null),
+          h(RouteFields, { value: r, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
+      }
+      const tools = i => h('span', { className: 'bm-fb-tools' },
+        h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: i === 1 ? 'Make this the default model' : 'Try this one earlier', 'aria-label': i === 1 ? 'Make fallback 1 the default model' : 'Move ' + (i ? 'fallback ' + i : 'default model') + ' up', onClick: () => moveAt(i, -1) }, '\u2191'),
+        h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === chain.length - 1, title: i === 0 ? 'Make this fallback 1' : 'Try this one later', 'aria-label': 'Move ' + (i ? 'fallback ' + i : 'default model') + ' down', onClick: () => moveAt(i, 1) }, '\u2193'),
+        h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: chain.length < 2, title: i === 0 ? 'Remove; fallback 1 becomes the default' : 'Remove this fallback', 'aria-label': 'Remove ' + (i ? 'fallback ' + i : 'default model'), onClick: () => removeAt(i) }, '\u2715'))
 
       useEffect(() => {
         if (providerCache) { applyDefault(providerCache.defaultProvider); return }
@@ -1023,23 +1108,17 @@
         h('label', { className: 'bm-field' },
           h('span', null, 'Rule name'),
           h('input', { className: 'bm-input', value: name, maxLength: 64, autoFocus: true, placeholder: 'e.g. Fast & cheap', onChange: e => setName(e.target.value) })),
-        h('fieldset', { className: 'bm-fieldset' },
-          h('legend', null, 'Default model'),
-          h(RouteFields, { value: primary, onChange: setPrimary, providers, idPrefix: 'bm-primary', required: true })),
-        h('fieldset', { className: 'bm-fieldset' },
-          h('legend', null, 'Fallback models'),
-          h('p', { className: 'bm-muted bm-fb-help' }, fallbacks.length
-            ? 'When a model fails, the agent tries the next one in this order at run time.'
-            : 'None. Bots on this rule will have no fallback model (any existing fallback is removed).'),
-          fallbacks.map((r, i) => h('div', { key: r._k, className: 'bm-fb', 'aria-label': 'Fallback ' + (i + 1) },
-            h('div', { className: 'bm-fb-head' },
-              h('span', { className: 'bm-fb-title' }, 'Fallback ' + (i + 1)),
-              h('span', { className: 'bm-fb-tools' },
-                h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: 'Try this one earlier', 'aria-label': 'Move fallback ' + (i + 1) + ' up', onClick: () => moveFallback(i, -1) }, '\u2191'),
-                h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === fallbacks.length - 1, title: 'Try this one later', 'aria-label': 'Move fallback ' + (i + 1) + ' down', onClick: () => moveFallback(i, 1) }, '\u2193'),
-                h(Btn, { variant: 'ghost', className: 'bm-icon-btn', title: 'Remove this fallback', 'aria-label': 'Remove fallback ' + (i + 1), onClick: () => removeFallback(i) }, '\u2715'))),
-            h(RouteFields, { value: r, onChange: v => setFallbackAt(i, v), providers, idPrefix: 'bm-fallback-' + r._k, required: true }))),
-          h('button', { type: 'button', className: 'bm-link bm-add-fb', onClick: addFallback }, fallbacks.length ? '+ Add another fallback model' : '+ Add fallback model')),
+        // One keyed list, so React keeps each model's fields (and its check) as it changes role.
+        h('fieldset', Object.assign({ className: cx('bm-fieldset', 'bm-chain', dropAt && dropAt.k === '__end' && 'bm-fieldset--drop') }, sectionDrop),
+          h('legend', null, 'Models'),
+          [routeItem(chain[0], 0),
+            h('div', { key: '__help', className: 'bm-chain-sep' },
+              h('div', { className: 'bm-chain-sep-title' }, 'Fallback models'),
+              h('p', { className: 'bm-muted bm-fb-help' }, fallbacks.length
+                ? 'When a model fails, the agent tries the next one in this order. Drag any model by its blank space to reorder; drop one above the default to make it the default.'
+                : 'None. Bots on this rule will have no fallback model (any existing fallback is removed).'))]
+            .concat(fallbacks.map((r, j) => routeItem(r, j + 1)), [
+              h('button', { key: '__add', type: 'button', className: 'bm-link bm-add-fb', onClick: addFallback }, fallbacks.length ? '+ Add another fallback model' : '+ Add fallback model')])),
         err ? h('div', { className: 'bm-banner bm-banner--error' }, err) : null,
         h('button', { type: 'submit', hidden: true })))
     }
@@ -1539,6 +1618,19 @@
   .bm-card--drop { border-style: solid; box-shadow: 0 0 0 2px color-mix(in srgb, var(--bm-accent) 35%, transparent); }
   .bm-root--create { outline: 2px dashed color-mix(in srgb, var(--bm-accent) 45%, transparent); outline-offset: -6px; border-radius: 12px; }
   .bm-fb { border-top: 1px solid var(--bm-border); padding-top: 8px; margin-top: 4px; }
+  .bm-route-item { position: relative; border-radius: 6px; }
+  .bm-route-item--movable { cursor: grab; }
+  .bm-route-item--movable:active { cursor: grabbing; }
+  .bm-route-item--movable input { cursor: text; }
+  .bm-route-item--lifted { opacity: .45; }
+  .bm-route-item--before::before, .bm-route-item--after::after {
+    content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: var(--bm-accent); pointer-events: none;
+  }
+  .bm-route-item--before::before { top: -3px; }
+  .bm-route-item--after::after { bottom: -3px; }
+  .bm-chain-sep { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--bm-border); }
+  .bm-chain-sep-title { font-weight: 600; font-size: 12px; margin-bottom: 2px; }
+  .bm-fieldset--drop { border-color: var(--bm-accent); }
   .bm-fb-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
   .bm-fb-title { font-size: 12px; font-weight: 600; }
   .bm-fb-tools { display: flex; gap: 2px; }

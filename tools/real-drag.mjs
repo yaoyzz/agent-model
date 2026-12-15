@@ -6,8 +6,9 @@
 // jsdom and synthetic events cannot catch drag bugs the browser enforces (a drop whose dropEffect
 // is not in effectAllowed is silently cancelled). This drives a native drag: mouse press on a bot
 // chip, Chrome's own drag session (intercepted to get the real drag data and allowed operations),
-// then dragOver + drop on (1) empty space and (2) a rule card, and (3) drags a rule card by its
-// blank space onto the next card, and reports what the page did.
+// then dragOver + drop on (1) empty space and (2) a rule card, (3) drags a rule card by its
+// blank space onto the next card, (4) drags a model in the rule editor onto the default slot,
+// and reports what the page did.
 
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
@@ -121,7 +122,26 @@ try {
   const after = await order()
   const ok3 = after[0] === before[1] && after[1] === before[0] && after.length === before.length
   console.log(`${ok3 ? 'PASS' : 'FAIL'} rule reorder by blank space: ${before.slice(0, 2).join(', ')} -> ${after.slice(0, 2).join(', ')}`)
-  failed = !(ok1 && ok2 && ok3)
+
+  // 4) rule editor (Deep thinkers: a default and three fallbacks): drag fallback 2 by its title row onto the top half of the default model
+  await evaluate("document.querySelector('.bm-rules section.bm-card[aria-label=\"Rule Deep thinkers\"] [title=\"Edit rule\"]').click()")
+  for (let i = 0; i < 40 && !(await evaluate("!!document.querySelector('.bm-modal .bm-fb')")); i++) await sleep(100)
+  const models = () => evaluate("[...document.querySelectorAll('.bm-modal .bm-chain [data-route]')].map(b => b.querySelectorAll('input.bm-input')[1].value)")
+  const chainBefore = await models()
+  const fb2 = await evaluate("(() => { const r = document.querySelectorAll('.bm-modal .bm-fb')[1].querySelector('.bm-fb-title').getBoundingClientRect(); return { x: r.right + 30, y: r.top + r.height / 2 } })()")
+  const topOfDefault = await evaluate("(() => { const r = document.querySelector('.bm-modal [aria-label=\"Default model\"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + 6 } })()")
+  await nativeDrag(fb2, topOfDefault)
+  const chainAfter = await models()
+  const ok4 = chainAfter.length === chainBefore.length && chainAfter[0] === chainBefore[2] && chainAfter[1] === chainBefore[0] && chainAfter[2] === chainBefore[1]
+  console.log(`${ok4 ? 'PASS' : 'FAIL'} editor model drag: [${chainBefore.join(', ')}] -> [${chainAfter.join(', ')}]`)
+  // ...and a press inside a field still selects text instead of dragging the model
+  const field = await center("document.querySelector('.bm-modal .bm-fb input.bm-input')")
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: field.x, y: field.y, button: 'left', clickCount: 1 })
+  const armed = await evaluate("document.querySelector('.bm-modal .bm-fb').draggable")
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: field.x, y: field.y, button: 'left', clickCount: 1 })
+  const ok5 = armed === false
+  console.log(`${ok5 ? 'PASS' : 'FAIL'} a press inside a field does not arm a model drag`)
+  failed = !(ok1 && ok2 && ok3 && ok4 && ok5)
 } catch (e) {
   console.error('ERROR', e.message)
   failed = true

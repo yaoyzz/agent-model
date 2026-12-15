@@ -384,6 +384,41 @@ async function exercise(Page, backend) {
   await act(async () => { setValue(fbInputs(1)[1], '') })   // half-filled entry blocks saving
   assert.equal([...modal.querySelectorAll('button')].find(b => b.textContent === 'Create rule').disabled, true)
   await act(async () => { setValue(fbInputs(1)[1], 'gpt-6.2-sol') })
+
+  // Drag a model to configure the chain: onto the default's top half -> it becomes the default;
+  // the old default becomes fallback 1. Drags never start on a field.
+  const models = () => [modal.querySelector('[aria-label="Default model"]')].concat(fbBlocks()).map(b => b.querySelectorAll('input.bm-input')[1].value)
+  const routeBlock = i => i === 0 ? modal.querySelector('[aria-label="Default model"]') : fbBlocks()[i - 1]
+  const store = new Map()
+  const dt = { setData: (k, v) => store.set(k, v), getData: k => store.get(k) || '', effectAllowed: '', dropEffect: '' }
+  const dragRoute = async (from, to, after) => {
+    const src = routeBlock(from)
+    const dst = routeBlock(to)
+    dst.getBoundingClientRect = () => ({ top: 0, height: 100, bottom: 100, left: 0, right: 100, width: 100 })
+    await act(async () => { fire(src, 'mousedown') })
+    assert.equal(src.draggable, true, 'blank space arms the drag')
+    await act(async () => { fire(src, 'dragstart', { dataTransfer: dt }) })
+    await act(async () => { fire(dst, 'dragover', { dataTransfer: dt, clientY: after ? 90 : 10 }) })
+    assert.ok(routeBlock(to).matches(after ? '.bm-route-item--after' : '.bm-route-item--before'), 'drop indicator')
+    await act(async () => { fire(routeBlock(to), 'drop', { dataTransfer: dt, clientY: after ? 90 : 10 }) })
+    await act(async () => { fire(src, 'dragend', { dataTransfer: dt }) })
+  }
+  const primaryModel = models()[0]
+  await act(async () => { fire(fbInputs(0)[1], 'mousedown') })
+  assert.equal(fbBlocks()[0].draggable, false, 'a field never starts a model drag')
+  await dragRoute(2, 0, false)
+  assert.deepEqual(models(), ['gpt-6.2-sol', primaryModel, 'claude-opus-5-5'], 'fallback 2 became the default')
+  assert.equal(store.get('application/x-agent-model-route') !== undefined, true)
+  assert.equal(modal.querySelector('.bm-route-item--before, .bm-route-item--after'), null, 'indicator cleared')
+  // Default dragged below the last fallback -> it becomes the last fallback.
+  await dragRoute(0, 2, true)
+  assert.deepEqual(models(), [primaryModel, 'claude-opus-5-5', 'gpt-6.2-sol'])
+  // Arrow buttons work across the whole chain: fallback 1 up = new default.
+  await act(async () => { fbBlocks()[0].querySelector('[aria-label="Make fallback 1 the default model"]').click() })
+  assert.deepEqual(models(), ['claude-opus-5-5', primaryModel, 'gpt-6.2-sol'])
+  await act(async () => { modal.querySelector('[aria-label="Move default model down"]').click() })
+  assert.deepEqual(models(), [primaryModel, 'claude-opus-5-5', 'gpt-6.2-sol'])
+
   // Thinking level per model: offered levels come from /check for that route.
   const effortSelect = i => fbBlocks()[i].querySelector('button.bm-effort-select')
   assert.equal(effortSelect(0).textContent, 'Default\u25BE', 'Default keeps the bot\u2019s own setting')

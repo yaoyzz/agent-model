@@ -51,6 +51,11 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 - **Thinking level per model**: each model in a rule has a **Thinking** menu: *Default* (keep
   the agent's own `agent.reasoning_effort`), *Off*, or a level Hermes offers for that model
   (minimal … max/ultra). Hermes keys levels by model, so a rule cannot give one model two levels.
+- **Drag models in the rule editor**: the default and the fallbacks form one ordered list. Drag a
+  model by its blank space or title onto another model's top or bottom half; dropping one above
+  the default makes it the new default, and the old default becomes fallback 1. The ↑ / ↓ / ✕
+  buttons do the same from the keyboard. Each model keeps its provider, model, base URL and
+  thinking level when it moves.
 - **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules
   start on your main one), then other providers by popularity. The model list shows that provider's
   available models, newest first. You can still type any id.
