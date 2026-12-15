@@ -159,6 +159,102 @@ class StoreTests(unittest.TestCase):
         lines = (Path(self.tmp.name) / "backups" / "a_b.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(lines[0])["model"], {"default": "x"})
 
+    def test_backup_keeps_only_non_secret_routing_fields(self):
+        cfg = {
+            "model": {"default": "m", "provider": "custom", "api_key": "sk-PRIMARY-SECRET", "api": "sk-API-SECRET",
+                      "key_env": "MY_KEY", "api_key_env": "OTHER_KEY", "headers": {"Authorization": "Bearer sk-HDR"},
+                      "base_url": "https://user:sk-PASS@llm.example.com:8443/v1?api_key=sk-QUERY#frag",
+                      "api_mode": "chat_completions", "context_length": 128000, "extra": {"token": "sk-NESTED"}},
+            "fallback_model": [
+                {"provider": "custom", "model": "f1", "api_key": "sk-FB1", "base_url": "https://h.example/v1?key=sk-FB-Q"},
+                {"provider": "anthropic", "model": "f2", "api": "sk-FB2", "headers": {"x-api-key": "sk-FB-HDR"}},
+                "not-a-dict", {"api_key": "sk-ONLY-SECRET"},
+            ],
+            "agent": {"reasoning_overrides": {"m": "high", "other": "low"}},
+            "providers": {"custom": {"api_key": "sk-UNRELATED"}},
+        }
+        core.append_backup(Path(self.tmp.name), "bot", cfg, "why", {"m": "low", "f2": "max"})
+        text = (Path(self.tmp.name) / "backups" / "bot.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("sk-", text)
+        for pointer in ("MY_KEY", "OTHER_KEY", "Authorization", "headers", "extra", "providers"):
+            self.assertNotIn(pointer, text)
+        entry = json.loads(text)
+        self.assertEqual(entry["model"], {"provider": "custom", "default": "m", "base_url": "https://llm.example.com:8443/v1",
+                                          "api_mode": "chat_completions", "context_length": 128000})
+        self.assertEqual(entry["fallback_model"], [
+            {"provider": "custom", "model": "f1", "base_url": "https://h.example/v1"},
+            {"provider": "anthropic", "model": "f2"}])
+        self.assertEqual(entry["reasoning_overrides"], {"m": "high", "f2": None})
+        single = core.backup_entry("b", {"fallback_model": {"provider": "p", "model": "x", "api_key": "sk-1"},
+                                         "model": "plain-model"}, "r")
+        self.assertEqual((single["model"], single["fallback_model"]), ("plain-model", {"provider": "p", "model": "x"}))
+        self.assertNotIn("reasoning_overrides", single)
+
+
+class EffortTests(unittest.TestCase):
+    def test_clean_effort(self):
+        self.assertEqual(core.clean_effort(None), "")
+        self.assertEqual(core.clean_effort(" Default "), "")
+        self.assertEqual(core.clean_effort("HIGH"), "high")
+        self.assertEqual(core.clean_effort("none"), "none")
+        for bad in ("turbo", 3, ["high"]):
+            with self.assertRaises(ValueError):
+                core.clean_effort(bad)
+        route = core.clean_route({**OPUS, "reasoning_effort": "xhigh"}, "default", required=True)
+        self.assertEqual(route, {**OPUS, "reasoning_effort": "xhigh"})
+        self.assertNotIn("reasoning_effort", core.clean_route({**OPUS, "reasoning_effort": ""}, "d", required=True))
+
+    def test_one_level_per_model(self):
+        self.assertEqual(core.rule_efforts({**OPUS, "reasoning_effort": "high"}, [{**SOL, "reasoning_effort": "low"}, SOL]),
+                         {"claude-opus-5-5": "high", "gpt-6.2-sol": "low"})
+        with self.assertRaises(ValueError):
+            core.rule_efforts({**OPUS, "reasoning_effort": "high"}, [{**OPUS, "provider": "x", "reasoning_effort": "low"}])
+        data = {"rules": []}
+        store = core.RuleStore(Path(tempfile.mkdtemp()))
+        with self.assertRaises(ValueError):
+            store.create(data, "R", {**OPUS, "reasoning_effort": "high"}, [{**OPUS, "reasoning_effort": "low"}])
+        rule = store.create(data, "R", {**OPUS, "reasoning_effort": "high"}, [SOL])
+        with self.assertRaises(ValueError):
+            store.update(data, rule["id"], {"name": "Renamed", "fallbacks": [{**OPUS, "reasoning_effort": "max"}]})
+        self.assertEqual((rule["name"], rule["fallbacks"]), ("R", [SOL]), "a refused edit changes nothing")
+
+    def test_apply_writes_overrides_and_detects_drift(self):
+        rule = {"primary": {**OPUS, "reasoning_effort": "high"}, "fallbacks": [{**SOL, "reasoning_effort": "none"}]}
+        raw = {"agent": {"max_turns": 5, "reasoning_effort": "low", "reasoning_overrides": {"other.model-1": "max"}}}
+        out = core.apply_rule_to_config(raw, rule)
+        self.assertEqual(out["agent"], {"max_turns": 5, "reasoning_effort": "low", "reasoning_overrides": {
+            "other.model-1": "max", "claude-opus-5-5": "high", "gpt-6.2-sol": "none"}})
+        self.assertEqual(raw["agent"]["reasoning_overrides"], {"other.model-1": "max"}, "input not mutated")
+        self.assertTrue(core.config_matches_rule(out, rule))
+        out["agent"]["reasoning_overrides"]["claude-opus-5-5"] = "low"
+        self.assertFalse(core.config_matches_rule(out, rule))
+        # "default" leaves an existing override alone
+        plain = core.apply_rule_to_config({"agent": {"reasoning_overrides": {"claude-opus-5-5": "low"}}}, {"primary": OPUS})
+        self.assertEqual(plain["agent"]["reasoning_overrides"], {"claude-opus-5-5": "low"})
+
+    def test_routes_from_config_copy_exact_model_levels(self):
+        cfg = {"model": {"default": "claude-opus-5-5", "provider": "anthropic"},
+               "fallback_model": [SOL], "agent": {"reasoning_overrides": {"claude-opus-5-5": "XHigh", "gpt-6.2-sol": "bogus"}}}
+        primary, chain = core.routes_from_config(cfg)
+        self.assertEqual(primary, {**OPUS, "reasoning_effort": "xhigh"})
+        self.assertEqual(chain, [SOL])
+
+
+class ConfigUpdateTests(unittest.TestCase):
+    def test_only_rule_owned_keys_change(self):
+        old = {"model": {"default": "a", "provider": "anthropic", "api_key": "sk-x", "max_tokens": 9},
+               "fallback_model": {"provider": "p", "model": "f"}, "agent": {"max_turns": 3}, "toolsets": ["x"]}
+        new = core.apply_rule_to_config(old, {"primary": {**SOL, "reasoning_effort": "high"}, "fallbacks": []})
+        self.assertEqual(core.config_updates(old, new), {
+            "model.api_key": None, "model.default": "gpt-6.2-sol", "model.provider": "openai-codex",
+            "fallback_model": None, "agent.reasoning_overrides": {"gpt-6.2-sol": "high"}})
+        self.assertEqual(core.config_updates(new, new), {})
+
+    def test_non_mapping_or_dotted_model_block_is_replaced_whole(self):
+        self.assertEqual(core.config_updates({"model": "old"}, {"model": {"default": "n"}}), {"model": {"default": "n"}})
+        self.assertEqual(core.config_updates({"model": {"a.b": 1}}, {"model": {"default": "n"}}), {"model": {"default": "n"}})
+        self.assertEqual(core.config_updates({}, {"model": {"default": "n"}}), {"model": {"default": "n"}})
+
 
 class HealthTests(unittest.TestCase):
     def test_retired_is_error_and_skips_catalog(self):

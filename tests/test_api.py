@@ -253,9 +253,9 @@ class ApiTests(unittest.TestCase):
             clock.time.return_value = now
             res = self.client.get(self.url("/activity"))
             self.assertEqual(res.status_code, 200)
-            self.assertEqual(res.json(), {"running": ["alpha", "solo"]})
+            self.assertEqual(res.json(), {"running": ["alpha", "solo"], "current": {}})
             clock.time.return_value = now + 2
-            self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": []})
+            self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": [], "current": {}})
             listing.assert_not_called()
             config.assert_not_called()
             health.assert_not_called()
@@ -269,7 +269,7 @@ class ApiTests(unittest.TestCase):
                 CREATE TABLE session_turn_leases(expires_at REAL);
                 INSERT INTO session_turn_leases VALUES ('broken');
             """)
-        self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": []})
+        self.assertEqual(self.client.get(self.url("/activity")).json(), {"running": [], "current": {}})
         usage = self.client.get(self.url("/usage?bot=default")).json()
         self.assertIsNone(usage["total"])
 
@@ -401,6 +401,158 @@ class ApiTests(unittest.TestCase):
         res = self.client.delete(self.url(f"/rules/{rule['id']}")).json()
         self.assertEqual(res["state"]["rules"], [])
         self.assertEqual(self.raw("default")["model"]["default"], "gpt-5.4")
+
+    def test_activity_reports_the_model_a_running_bot_is_on(self):
+        now = 2_000_000_000.5
+        root = self.home / "profiles"
+        _write(root / "solo" / "profile.yaml", "display_name: Solo\n")
+        schema = """
+            CREATE TABLE session_turn_leases(conversation_id TEXT PRIMARY KEY, holder TEXT, acquired_at REAL, expires_at REAL);
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, model TEXT, billing_provider TEXT, parent_session_id TEXT,
+                                  end_reason TEXT, started_at REAL, last_activity_at REAL);
+        """
+        usage = """CREATE TABLE session_model_usage(session_id TEXT, model TEXT, billing_provider TEXT,
+                                                    task TEXT, last_seen REAL);"""
+        with closing(sqlite3.connect(root / "alpha" / "state.db")) as conn:
+            conn.executescript(schema + usage)
+            conn.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)", [
+                ("root", "claude-sonnet-5-5", "anthropic", None, "compression", 1, 1),
+                ("child", "claude-sonnet-5-5", "anthropic", "root", None, 2, 2),
+                ("forked", "gpt-6-sol", "openai-codex", "child", "user_exit", 3, 3),   # parent not compressed
+                ("other", "claude-opus-5-5", "anthropic", None, None, 4, 4),
+            ])
+            conn.executemany("INSERT INTO session_model_usage VALUES (?, ?, ?, ?, ?)", [
+                ("root", "claude-sonnet-5-5", "anthropic", "", 1),
+                ("child", "gpt-6-luna", "openai-codex", "", 5),          # fallback took over this turn
+                ("child", "gpt-6-sol", "openai-codex", "background_review", 9),
+                ("forked", "gpt-6-sol", "openai-codex", "", 10),
+                ("other", "claude-opus-5-5", "anthropic", "", 11),
+            ])
+            conn.execute("INSERT INTO session_turn_leases VALUES ('root', 'h', ?, ?)", (now - 5, now + 30))
+            conn.commit()
+        with closing(sqlite3.connect(root / "beta" / "state.db")) as conn:   # older schema: no usage table
+            conn.executescript(schema)
+            conn.execute("INSERT INTO sessions VALUES ('s', 'gpt-6-sol', 'openai-codex', NULL, NULL, 1, 2)")
+            conn.execute("INSERT INTO session_turn_leases VALUES ('s', 'h', ?, ?)", (now - 5, now + 30))
+            conn.commit()
+        (root / "solo").mkdir(exist_ok=True)
+        with closing(sqlite3.connect(root / "solo" / "state.db")) as conn:   # lease only
+            conn.execute("CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL)")
+            conn.execute("INSERT INTO session_turn_leases VALUES ('x', ?)", (now + 30,))
+            conn.commit()
+        with patch.object(self.api, "time") as clock:
+            clock.time.return_value = now
+            res = self.client.get(self.url("/activity")).json()
+        self.assertEqual(sorted(res["running"]), ["alpha", "beta", "solo"])
+        self.assertEqual(res["current"], {"alpha": {"provider": "openai-codex", "model": "gpt-6-luna"},
+                                          "beta": {"provider": "openai-codex", "model": "gpt-6-sol"}})
+
+    def _alpha_with_secrets(self):
+        text = ("# alpha profile - keep this comment\n"
+                "model:\n  default: claude-sonnet-5-5\n  provider: anthropic\n  max_tokens: 4096\n"
+                "  api_key: sk-ALPHA-INLINE-SECRET\n"
+                "fallback_model:\n"
+                "  - provider: custom\n    model: local-llm\n"
+                "    base_url: https://u:sk-FB-PASS@llm.internal/v1?token=sk-FB-QUERY\n"
+                "    api_key: sk-FB-INLINE\n    key_env: ALPHA_FB_KEY\n"
+                "  - provider: openai-codex\n    model: gpt-5.4\n"
+                "# agent settings - keep this one too\n"
+                "agent:\n  max_turns: 77\n  reasoning_effort: low\n  reasoning_overrides:\n    some.other-model: max\n"
+                "providers:\n  custom:\n    api_key: sk-PROVIDER-SECRET\n"
+                "toolsets: [web, terminal]\n"
+                "display:\n  skin: mono\n")
+        _write(self.home / "profiles" / "alpha" / "config.yaml", text)
+        return text
+
+    def test_apply_writes_only_rule_keys_with_keyed_updates(self):
+        from hermes_cli import config_backend
+        self._alpha_with_secrets()
+        before = self.raw("alpha")
+        others = {p: p.read_bytes() for p in (self.home / "config.yaml", self.home / "profiles" / "beta" / "config.yaml")}
+        res = self.client.post(self.url("/rules"), json={
+            "name": "Think", "primary": {"provider": "anthropic", "model": "claude-opus-5-5", "reasoning_effort": "high"},
+            "fallbacks": [{"provider": "openai-codex", "model": "gpt-6.2-sol", "reasoning_effort": "none"}]}).json()
+        rule = res["state"]["rules"][0]
+        self.assertEqual(rule["primary"]["reasoning_effort"], "high")
+        sent = []
+        real = config_backend.write_config_keys
+
+        def record(path, updates):
+            sent.append((Path(path), dict(updates)))
+            return real(path, updates)
+
+        def refuse(*_a, **_k):
+            raise AssertionError("whole-document config write")
+
+        with (patch.object(config_backend, "write_config_keys", side_effect=record),
+              patch.object(config_backend, "write_config_document", side_effect=refuse),
+              patch("hermes_cli.config.atomic_config_replace", side_effect=refuse, create=True)):
+            res = self.client.post(self.url("/assign"), json={"bot": "alpha", "rule_id": rule["id"]}).json()
+        self.assertEqual(res["applied"], [{"bot": "alpha", "changed": True, "error": ""}])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], self.home / "profiles" / "alpha" / "config.yaml")
+        self.assertEqual(set(sent[0][1]), {"model.default", "model.api_key", "fallback_model", "agent.reasoning_overrides"})
+
+        after = self.raw("alpha")
+        self.assertEqual(after["model"], {"default": "claude-opus-5-5", "provider": "anthropic", "max_tokens": 4096})
+        self.assertEqual(after["fallback_model"], {"provider": "openai-codex", "model": "gpt-6.2-sol"})
+        self.assertEqual(after["agent"], {"max_turns": 77, "reasoning_effort": "low", "reasoning_overrides": {
+            "some.other-model": "max", "claude-opus-5-5": "high", "gpt-6.2-sol": "none"}})
+        for key in set(before) - {"model", "fallback_model", "agent"}:
+            self.assertEqual(after[key], before[key], f"unrelated setting {key} survives")
+        text = (self.home / "profiles" / "alpha" / "config.yaml").read_text(encoding="utf-8")
+        self.assertIn("# alpha profile - keep this comment", text)
+        self.assertIn("# agent settings - keep this one too", text)
+        for path, raw in others.items():
+            self.assertEqual(path.read_bytes(), raw, "other profiles are not touched")
+
+        # Hermes resolves the written levels for the primary and for fallback activation.
+        from hermes_constants import resolve_reasoning_config
+        self.assertEqual(resolve_reasoning_config(after, "claude-opus-5-5"), {"enabled": True, "effort": "high"})
+        self.assertEqual(resolve_reasoning_config(after, "gpt-6.2-sol"), {"enabled": False})
+        self.assertEqual(resolve_reasoning_config(after, "some.other-model"), {"enabled": True, "effort": "max"})
+
+        backup = (self.home / "plugin-data" / "agent-model" / "backups" / "alpha.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("sk-", backup)
+        self.assertNotIn("ALPHA_FB_KEY", backup)
+        entry = json.loads(backup)
+        self.assertEqual(entry["model"], {"provider": "anthropic", "default": "claude-sonnet-5-5"})
+        self.assertEqual(entry["fallback_model"], [
+            {"provider": "custom", "model": "local-llm", "base_url": "https://llm.internal/v1"},
+            {"provider": "openai-codex", "model": "gpt-5.4"}])
+        self.assertEqual(entry["reasoning_overrides"], {"claude-opus-5-5": None, "gpt-6.2-sol": None})
+
+        # In sync now; a hand-edited level is drift that "apply" repairs without a second backup of secrets.
+        state = self.client.get(self.url("/state")).json()
+        bot = next(b for b in state["bots"] if b["name"] == "alpha")
+        self.assertTrue(bot["in_sync"])
+        self.assertEqual(bot["primary"]["reasoning_effort"], "high")
+        from hermes_cli.config_backend import write_config_key
+        write_config_key(self.home / "profiles" / "alpha" / "config.yaml", "agent.reasoning_overrides",
+                         {**after["agent"]["reasoning_overrides"], "claude-opus-5-5": "low"})
+        state = self.client.get(self.url("/state")).json()
+        self.assertFalse(next(b for b in state["bots"] if b["name"] == "alpha")["in_sync"])
+        res = self.client.post(self.url(f"/rules/{rule['id']}/apply")).json()
+        self.assertEqual(res["applied"], [{"bot": "alpha", "changed": True, "error": ""}])
+        self.assertEqual(self.raw("alpha")["agent"]["reasoning_overrides"]["claude-opus-5-5"], "high")
+        lines = (self.home / "plugin-data" / "agent-model" / "backups" / "alpha.jsonl").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(lines.splitlines()[-1])["reasoning_overrides"],
+                         {"claude-opus-5-5": "low", "gpt-6.2-sol": "none"})
+        self.assertNotIn("sk-", lines)
+
+    def test_thinking_level_validation_and_supported_levels(self):
+        bad = self.client.post(self.url("/rules"), json={
+            "name": "Bad", "primary": {"provider": "anthropic", "model": "claude-opus-5-5", "reasoning_effort": "turbo"}})
+        self.assertEqual(bad.status_code, 400)
+        clash = self.client.post(self.url("/rules"), json={
+            "name": "Clash", "primary": {"provider": "anthropic", "model": "claude-opus-5-5", "reasoning_effort": "high"},
+            "fallbacks": [{"provider": "anthropic", "model": "claude-opus-5-5", "reasoning_effort": "low"}]})
+        self.assertEqual(clash.status_code, 400)
+        self.assertIn("thinking", clash.json()["detail"])
+        levels = self.client.get(self.url("/check"), params={"provider": "openai-codex", "model": "gpt-6.2-sol"}).json()["efforts"]
+        self.assertEqual(levels[0], "none")
+        self.assertTrue(set(levels) <= set(self.api.core.REASONING_EFFORTS))
+        self.assertEqual(levels, sorted(levels, key=self.api.core.REASONING_EFFORTS.index))
 
     def test_rules_imported_from_old_bot_model_dir(self):
         old = self.home / "plugin-data" / "bot-model"

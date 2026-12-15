@@ -5,10 +5,12 @@ injected by ``plugin_api.py`` so this module can be unit-tested without a Hermes
 
 Vocabulary
 ----------
-route   ``{"provider": str, "model": str, "base_url"?: str}``: one model on one provider.
+route   ``{"provider": str, "model": str, "base_url"?: str, "reasoning_effort"?: str}``: one model
+        on one provider, optionally with the thinking level the rule pins for that model.
 rule    a named ``primary`` route + an ordered ``fallbacks`` chain (any length, may be empty) plus
         the bots that follow it. Hermes walks the chain in order at run time.
-bot     a Hermes profile; its ``config.yaml`` carries ``model:`` and ``fallback_model:``.
+bot     a Hermes profile; its ``config.yaml`` carries ``model:``, ``fallback_model:`` and
+        ``agent.reasoning_overrides``.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 SCHEMA_VERSION = 1
 MAX_NAME = 64
@@ -34,6 +37,14 @@ MAX_FIELD = 256
 ENDPOINT_CREDENTIAL_KEYS = ("api_key", "api")
 ENDPOINT_KEY_POINTER_KEYS = ("key_env", "api_key_env")
 ROUTE_BOUND_KEYS = ("base_url", "api_mode")
+
+# Thinking levels a rule may pin per model (Hermes' ``VALID_REASONING_EFFORTS`` plus ``none``,
+# which turns thinking off). Written to ``agent.reasoning_overrides.<model>`` of each member bot.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+# The only fields a backup line keeps. Everything else (inline ``api_key``/``api``, key pointers,
+# extra headers, unknown keys) can carry or locate a credential and is never written to disk.
+BACKUP_ROUTE_FIELDS = ("provider", "default", "model", "base_url", "api_mode", "context_length")
 
 # Providers whose catalog cannot be checked meaningfully (self-hosted, user endpoints, routers).
 UNCHECKABLE_PROVIDERS = frozenset({
@@ -79,7 +90,38 @@ def clean_route(raw: Any, field: str, *, required: bool) -> Optional[dict]:
     route = {"provider": provider, "model": model}
     if base_url:
         route["base_url"] = base_url.rstrip("/")
+    effort = clean_effort(raw.get("reasoning_effort"), f"{field}.reasoning_effort")
+    if effort:
+        route["reasoning_effort"] = effort
     return route
+
+
+def clean_effort(value: Any, field: str = "reasoning_effort") -> str:
+    """A thinking level, or ``""`` for "use the profile's setting" (``None``/``""``/``default``)."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    value = value.strip().lower()
+    if value in ("", "default"):
+        return ""
+    if value not in REASONING_EFFORTS:
+        raise ValueError(f"{field} must be one of: default, {', '.join(REASONING_EFFORTS)}")
+    return value
+
+
+def rule_efforts(primary: Optional[dict], fallbacks: Iterable[dict]) -> dict:
+    """``{model: level}`` a rule pins. Hermes keys thinking levels by model, so one model listed
+    twice with different levels cannot be honoured and is refused."""
+    out: dict[str, str] = {}
+    for route in [primary, *fallbacks]:
+        if not isinstance(route, dict) or not route.get("reasoning_effort"):
+            continue
+        model, effort = route["model"], route["reasoning_effort"]
+        if out.get(model, effort) != effort:
+            raise ValueError(f"model {model} is listed with two different thinking levels")
+        out[model] = effort
+    return out
 
 
 def route_key(route: Optional[dict]) -> str:
@@ -128,7 +170,25 @@ def routes_from_config(raw_cfg: Any) -> tuple[dict, list[dict]]:
         raise ValueError("this bot has no model configured, so there is nothing to copy into a rule")
     if not primary.get("provider"):
         raise ValueError("this bot's model has no provider set; set one (hermes model) or create the rule by hand")
-    return primary, routes_from_fallback(cfg.get("fallback_model"))
+    overrides = reasoning_overrides(cfg)
+    return (with_effort(primary, overrides),
+            [with_effort(r, overrides) for r in routes_from_fallback(cfg.get("fallback_model"))])
+
+
+def reasoning_overrides(raw_cfg: Any) -> dict:
+    """A config's ``agent.reasoning_overrides`` mapping (``{}`` when unset or malformed)."""
+    agent = raw_cfg.get("agent") if isinstance(raw_cfg, dict) else None
+    overrides = agent.get("reasoning_overrides") if isinstance(agent, dict) else None
+    return overrides if isinstance(overrides, dict) else {}
+
+
+def with_effort(route: dict, overrides: dict) -> dict:
+    """*route* plus the thinking level the config pins for exactly its model, if valid."""
+    if not route.get("model"):
+        return route
+    level = overrides.get(route["model"])
+    level = level.strip().lower() if isinstance(level, str) else ""
+    return {**route, "reasoning_effort": level} if level in REASONING_EFFORTS else route
 
 
 def _fallback_entry(fb: Any) -> Optional[dict]:
@@ -248,7 +308,11 @@ def fallback_block(routes: Any) -> Any:
 
 
 def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
-    """Return a copy of a bot's raw config with the rule's routes applied."""
+    """Return a copy of a bot's raw config with the rule's routes applied.
+
+    Thinking levels the rule pins land in ``agent.reasoning_overrides`` (Hermes resolves them per
+    model, fallbacks included); other models' overrides and a "default" level leave it untouched.
+    """
     cfg = copy.deepcopy(raw_cfg) if isinstance(raw_cfg, dict) else {}
     cfg["model"] = apply_primary(cfg.get("model"), rule["primary"])
     fb = fallback_block(rule_fallbacks(rule))
@@ -256,6 +320,12 @@ def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
         cfg["fallback_model"] = fb
     else:
         cfg.pop("fallback_model", None)
+    want = rule_efforts(rule.get("primary"), rule_fallbacks(rule))
+    if want and any(reasoning_overrides(cfg).get(m) != e for m, e in want.items()):
+        agent = cfg.get("agent")
+        agent = dict(agent) if isinstance(agent, dict) else {}
+        agent["reasoning_overrides"] = {**reasoning_overrides(cfg), **want}
+        cfg["agent"] = agent
     return cfg
 
 
@@ -265,7 +335,13 @@ def config_matches_rule(raw_cfg: Any, rule: dict) -> bool:
     have = routes_from_fallback(cfg.get("fallback_model"))
     want = rule_fallbacks(rule)
     fb_ok = len(have) == len(want) and all(_same_route(a, b) for a, b in zip(have, want))
-    return primary_ok and fb_ok
+    try:
+        efforts = rule_efforts(rule.get("primary"), want)
+    except ValueError:
+        return False
+    overrides = reasoning_overrides(cfg)
+    effort_ok = all(overrides.get(m) == e for m, e in efforts.items())
+    return primary_ok and fb_ok and effort_ok
 
 
 # --------------------------------------------------------------------------------------------
@@ -369,20 +445,23 @@ class RuleStore:
             "created_at": _now(),
             "updated_at": _now(),
         }
+        rule_efforts(rule["primary"], rule["fallbacks"])
         data["rules"].append(rule)
         return rule
 
     def update(self, data: dict, rule_id: str, patch: dict) -> dict:
         rule = self.find(data, rule_id)
+        name = rule["name"]
         if "name" in patch:
             name = self.clean_name(patch["name"])
             if any(r is not rule and r["name"].lower() == name.lower() for r in data["rules"]):
                 raise ValueError(f"a rule named '{name}' already exists")
-            rule["name"] = name
-        if "primary" in patch:
-            rule["primary"] = clean_route(patch["primary"], "default", required=True)
+        primary = clean_route(patch["primary"], "default", required=True) if "primary" in patch else rule["primary"]
+        chain = clean_routes(patch["fallbacks"]) if "fallbacks" in patch else rule_fallbacks(rule)
+        rule_efforts(primary, chain)  # validate before touching the stored rule
+        rule["name"], rule["primary"] = name, primary
         if "fallbacks" in patch:
-            rule["fallbacks"] = clean_routes(patch["fallbacks"])
+            rule["fallbacks"] = chain
             rule.pop("fallback", None)
         rule["updated_at"] = _now()
         return rule
@@ -412,15 +491,103 @@ class RuleStore:
         data["rules"] = ordered + [r for r in data["rules"] if r["id"] in by_id]
 
 
-def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str) -> None:
-    """Record a bot's previous model blocks before rewriting them (one JSON line per change)."""
+def _safe_url(value: Any) -> Any:
+    """A base URL without userinfo, query or fragment: the parts that can carry a credential."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:
+        return None
+    if not parts.scheme or not parts.hostname:
+        return None
+    host = parts.hostname if ":" not in parts.hostname else f"[{parts.hostname}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def backup_route(block: Any) -> Any:
+    """The non-secret routing fields of one ``model:`` block or fallback entry.
+
+    Only :data:`BACKUP_ROUTE_FIELDS` with scalar values survive; credentials, key pointers,
+    headers and any unknown key are dropped, and ``base_url`` loses userinfo/query/fragment.
+    """
+    if isinstance(block, str):
+        return block.strip() or None
+    if not isinstance(block, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in BACKUP_ROUTE_FIELDS:
+        value = block.get(key)
+        if key == "base_url":
+            value = _safe_url(value)
+        if isinstance(value, bool) or value is None or not isinstance(value, (str, int, float)):
+            continue
+        out[key] = value
+    return out or None
+
+
+def backup_fallbacks(fb: Any) -> Any:
+    """:func:`backup_route` for ``fallback_model`` (one entry or an ordered chain)."""
+    if isinstance(fb, list):
+        return [r for r in (backup_route(e) for e in fb if isinstance(e, dict)) if r]
+    return backup_route(fb) if isinstance(fb, dict) else None
+
+
+def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()) -> dict:
+    """One backup line: the routing a bot had before a rewrite, minus anything secret.
+
+    ``models`` are the models whose ``agent.reasoning_overrides`` the rewrite may touch; their
+    previous levels (``None`` = unset) are recorded so the change can be undone by hand.
+    """
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     entry = {"at": _now(), "bot": bot, "reason": reason,
-             "model": cfg.get("model"), "fallback_model": cfg.get("fallback_model")}
+             "model": backup_route(cfg.get("model")), "fallback_model": backup_fallbacks(cfg.get("fallback_model"))}
+    overrides = reasoning_overrides(cfg)
+    levels = {m: (overrides.get(m) if isinstance(overrides.get(m), str) else None) for m in models}
+    if levels:
+        entry["reasoning_overrides"] = levels
+    return entry
+
+
+def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()) -> None:
+    """Record a bot's previous routing before rewriting it (one JSON line per change)."""
+    entry = backup_entry(bot, raw_cfg, reason, models)
     path = Path(data_dir) / "backups" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', bot)}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+
+
+def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
+    """Dotted-key updates (``None`` = remove) that turn *old_cfg* into *new_cfg*, limited to what
+    a rule owns: ``model.*``, ``fallback_model`` and ``agent.reasoning_overrides``.
+
+    ``model`` keys are set one by one so unrelated keys in the block stay as they are; a block
+    that is not a mapping on either side (or has a dotted key) is replaced as a whole. The
+    overrides mapping is written as one value because model ids contain dots.
+    """
+    old = old_cfg if isinstance(old_cfg, dict) else {}
+    new = new_cfg if isinstance(new_cfg, dict) else {}
+    updates: dict[str, Any] = {}
+    om, nm = old.get("model"), new.get("model")
+    if om != nm:
+        if isinstance(om, dict) and isinstance(nm, dict) and all(
+                isinstance(k, str) and "." not in k for k in (*om, *nm)):
+            for key in sorted(set(om) | set(nm)):
+                if (key in om) != (key in nm) or om.get(key) != nm.get(key):
+                    updates[f"model.{key}"] = copy.deepcopy(nm[key]) if key in nm else None
+        else:
+            updates["model"] = copy.deepcopy(nm)
+    if old.get("fallback_model") != new.get("fallback_model"):
+        updates["fallback_model"] = copy.deepcopy(new.get("fallback_model"))
+    if reasoning_overrides(old) != reasoning_overrides(new):
+        updates["agent.reasoning_overrides"] = copy.deepcopy(reasoning_overrides(new)) or None
+    return updates
 
 
 # --------------------------------------------------------------------------------------------
@@ -566,8 +733,10 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         except Exception as exc:  # unreadable config: show the bot, flag it
             cfg, err = {}, str(exc)
         cfg = cfg if isinstance(cfg, dict) else {}
+        overrides = reasoning_overrides(cfg)
         primary = route_from_model_block(cfg.get("model"))
-        chain = routes_from_fallback(cfg.get("fallback_model"))
+        primary = with_effort(primary, overrides) if primary else None
+        chain = [with_effort(r, overrides) for r in routes_from_fallback(cfg.get("fallback_model"))]
         rule = assigned.get(b["name"])
         bots_out.append({
             **{k: v for k, v in b.items() if k != "path"},

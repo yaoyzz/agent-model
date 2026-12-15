@@ -4,10 +4,16 @@
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
-> **New in 0.7.0:** Click the chart icon next to **Filter bots** to show or hide token usage. **7d** and **Total** sit to the right of the agent name and model without changing card size. Desktop and the web dashboard each remember your choice on this device.
-> Each agent has its own color. A ring marks a running turn, even when the agent is unassigned.
+> **New in 0.8.0:**
+> - Running agents are listed first, then the busiest agents over the last seven days.
+> - Hover over an agent to see its **7d** and **Total** token counts.
+> - A running agent shows the model it is using right now.
+> - Each rule model can set a **thinking level**.
+> - Drag a rule's grip (⠇) to reorder rules.
 >
-> ![Inline token counts on all agent cards (sample data)](docs/screenshots/usage.png)
+> Backups now keep only non-secret routing fields, and config changes write only the keys a rule owns.
+>
+> Each agent has its own color. A ring marks a running turn, even when the agent is unassigned.
 
 > **Drag a bot onto empty space to create a rule from it.** Drop any bot anywhere outside the
 > *Unassigned* column and the rule cards, and agent-model creates a rule that matches the bot's
@@ -31,20 +37,27 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 - Agents appear even if they have no Hermes group. Those without a model rule appear in **Unassigned**. Search by the bot title shown in Hermes or its profile ID.
 - The page checks for active turns every five seconds. An online gateway alone does not trigger the ring. Reduced-motion settings keep the ring still. Turns without a recorded lease may not appear.
-- The **Token usage** toggle reads each profile’s local `state.db` in one request. Cards use `k` for thousands, `m` for millions and `b` for billions. Hover over a count for the exact numbers. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
+- **Order:** in every rule card and in *Unassigned*, running agents come first, then the rest by seven-day token usage, most first. Agents with equal or unknown counts keep board order.
+- **Current model:** a running agent shows the model its live turn is on, marked with a green dot. This can differ from the rule after a fallback or a session `/model` switch. It is read from the leased conversation in the profile's `state.db`, including continuations after compression, and the latest main-turn model wins. The tooltip lists the running model and the configured default. When no model is recorded yet, the card shows the default.
+- **Token usage** is loaded with the board in one request that reads each profile’s local `state.db`. Each card shows **7d** and **Total** only while you hover over or focus it. Counts use `k` for thousands, `m` for millions, `b` for billions and `t` for trillions; the hover title gives exact numbers. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
 
 ## Features
 
 - **Rules**: a name, a default model (`provider` + `model`) and an ordered chain of fallback
   models of any length (none by default). When a model fails, Hermes tries the next one. Custom
-  endpoints can set a base URL.
+  endpoints can set a base URL. Drag a rule card's grip (⠇) onto the left or right half of
+  another card to reorder rules, or focus the grip and use the arrow keys.
+- **Thinking level per model**: each model in a rule has a **Thinking** choice: *Default* (keep
+  the agent's own `agent.reasoning_effort`), *Off*, or a level Hermes offers for that model
+  (minimal … max/ultra). Hermes keys levels by model, so a rule cannot give one model two levels.
 - **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules
   start on your main one), then other providers by popularity. The model list shows that provider's
   available models, newest first. You can still type any id.
 - **Drag and drop** between *Unassigned* and rules. A small menu on each bot card does the same
   thing without dragging.
-- **Applies to real config**: assigning a bot sets `model.default` / `model.provider` and
-  `fallback_model` in that bot's `config.yaml`. Other settings and comments are kept.
+- **Applies to real config**: assigning a bot sets `model.default` / `model.provider`,
+  `fallback_model` and the rule's thinking levels in that bot's `config.yaml`, through Hermes'
+  keyed config writer. Other settings and comments are kept.
 - **Outdated-model warnings** for each rule model and each bot's current model:
 
   | Sign | Meaning |
@@ -58,9 +71,9 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
   be verified, so they never show a warning.
 - **Drift detection**: if a bot's model is changed somewhere else (`hermes model`, the Bots
   editor), its card shows ↻. **Apply** on the rule sets it back.
-- **Safe by default**: before a bot's model blocks are changed, the old ones are added to
-  `plugin-data/agent-model/backups/<bot>.jsonl`. When a bot is moved back to *Unassigned* or a rule
-  is deleted, its config stays as it is.
+- **Safe by default**: before a bot's routing is changed, its previous routing is added to
+  `plugin-data/agent-model/backups/<bot>.jsonl`, with non-secret fields only (see *Scope and
+  safety*). When a bot is moved back to *Unassigned* or a rule is deleted, its config stays as it is.
 - **Two surfaces, one UI**: an *Agent Model* page in **Hermes Desktop** (sidebar entry and ⌘K
   palette command "Open Agent Model") and an **Agent Model** tab in the web dashboard
   (`hermes dashboard`).
@@ -123,10 +136,47 @@ fallback_model:                # the rule's chain, in order; removed if the rule
 A rule with exactly one fallback writes the classic single-entry form
 (`fallback_model: {provider, model}`).
 
+Thinking levels the rule sets are merged into `agent.reasoning_overrides`; other models' entries
+and the agent's global `agent.reasoning_effort` are left alone:
+
+```yaml
+agent:
+  reasoning_effort: medium       # untouched: used by models without an override
+  reasoning_overrides:
+    claude-opus-5-5: high        # rule default, Thinking: High
+    gpt-6.2-sol: none            # fallback, Thinking: Off
+```
+
 - If the provider stays the same, the bot keeps its endpoint settings (`base_url`, `key_env`, …).
 - If the provider changes, settings tied to the old endpoint (`base_url`, `api_mode`, `api_key`,
   `key_env`, `context_length`) are removed. Hermes then works them out again for the new provider.
 - Sessions that are already running keep their model. New sessions and turns use the new one.
+
+## Scope and safety
+
+**Cross-profile scope.** The backend runs inside one Hermes process, the gateway or the dashboard
+of whichever profile started it, but it manages **every** profile under the Hermes root:
+
+| What | Profiles | Access |
+|---|---|---|
+| `<root>/plugin-data/agent-model/rules.json`, `backups/` | shared by all | read/write |
+| each profile's `config.yaml` | all live profiles | read; write **only** for members of a rule being applied |
+| each profile's `state.db` | all live profiles | read-only (activity, current model, usage) |
+
+Writes to another profile happen only when you assign it to a rule, edit or apply a rule it
+follows, or create a rule from it. The only keys written are `model.<key>` (`default`,
+`provider`, and endpoint keys removed on a provider change), `fallback_model` and
+`agent.reasoning_overrides`. They go through `hermes_cli.config_backend.write_config_keys` as
+one grouped update. On the file backend, every other key and comment stays byte-for-byte the
+same. On a remote config backend, the update is one compare-and-swap patch. The plugin never
+writes a whole `config.yaml`, and it refuses to write on a Hermes without the keyed writer.
+
+**Backups contain no secrets.** Each line in `backups/<bot>.jsonl` records the previous routing
+of the default model and of every fallback entry. It keeps only `provider`, `default`/`model`,
+`base_url` (with user info, query string and fragment removed), `api_mode` and
+`context_length`, plus the previous `reasoning_overrides` of the models the change touches.
+`api_key`, `api`, `key_env`, headers and any other key are not recorded. Backups are for undoing
+a change by hand, so re-enter credentials from your own store if you restore one.
 
 ## API
 
@@ -135,10 +185,10 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
-| GET | `/activity` | `running`: profile IDs with an unexpired turn lease |
+| GET | `/activity` | `running`: profile IDs with an unexpired turn lease; `current`: `{profile: {provider, model}}` each running profile is on now (when recorded) |
 | GET | `/usage/all` | Seven-day and total counts for every live profile, keyed by profile ID under `usage` |
 | GET | `/usage?bot=<profile-id>` | `last_7_days` and `total` token counts; `null` when unavailable |
-| POST | `/rules` | create `{name, primary:{provider,model,base_url?}, fallbacks:[route, ...]}` |
+| POST | `/rules` | create `{name, primary:{provider,model,base_url?,reasoning_effort?}, fallbacks:[route, ...]}` |
 | PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
 | DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |
 | POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |
@@ -146,7 +196,7 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | POST | `/assign` | `{bot, rule_id or null}` move a bot |
 | POST | `/reorder` | `{order:[rule ids]}` |
 | GET | `/catalog[?provider=]` | providers (signed-in first) + `default_provider`, plus that provider's models newest first |
-| GET | `/check?provider=&model=[&base_url=]` | health of a single model |
+| GET | `/check?provider=&model=[&base_url=]` | health of a single model, plus `efforts`: thinking levels Hermes offers for it |
 
 ## Development
 

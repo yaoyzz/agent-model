@@ -1,14 +1,20 @@
 """agent-model backend, mounted at /api/plugins/agent-model/.
 
 Rules live in ``<hermes root>/plugin-data/agent-model/rules.json`` (shared by every profile, because
-bots ARE profiles). Assigning a bot to a rule rewrites that profile's ``config.yaml`` ``model:`` and
-``fallback_model:`` blocks; the previous blocks are appended to ``backups/<bot>.jsonl`` first.
+bots ARE profiles). Assigning a bot to a rule updates only the keys a rule owns in that profile's
+``config.yaml`` (``model.*``, ``fallback_model`` and ``agent.reasoning_overrides``) through Hermes'
+keyed config writer; the previous routing (non-secret fields only) is appended to
+``backups/<bot>.jsonl`` first.
+
+Cross-profile scope: this backend runs in one Hermes process but reads every live profile under
+the Hermes root (config, and ``state.db`` read-only for usage/activity) and, on a rule change,
+writes the rule-owned keys of every member profile. Nothing else in another profile is touched.
 
 Routes
   GET    /state                 rules, bots, model health (``?wait=1`` waits for provider catalogs)
   GET    /usage                 ``?bot=``: seven-day and all-time session token counts
   GET    /usage/all             same counts for every live bot, keyed by canonical name
-  GET    /activity              canonical bot ids with unexpired turn leases
+  GET    /activity              bots with unexpired turn leases + the model each is running now
   POST   /rules                 create a rule            {name, primary, fallbacks: [route, ...]}
   PATCH  /rules/{id}            edit a rule (re-applied to its bots)
   DELETE /rules/{id}            delete a rule (its bots become unassigned, configs untouched)
@@ -17,7 +23,7 @@ Routes
   POST   /assign                move a bot               {bot, rule_id|null, index?}
   POST   /reorder               order rule cards         {order: [rule ids]}
   GET    /catalog               providers (+ models of ``?provider=``) for the rule editor
-  GET    /check                 health of one route      ``?provider=&model=&base_url=``
+  GET    /check                 health + thinking levels of one route ``?provider=&model=&base_url=``
 """
 
 from __future__ import annotations
@@ -244,22 +250,21 @@ def _read_cfg(bot: dict) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _write_cfg(path: Path, data: dict) -> None:
-    """Persist a whole raw config document (keys we removed are meant to go)."""
+def _write_cfg(path: Path, old: dict, new: dict) -> dict:
+    """Write only the keys a rule owns (see ``core.config_updates``) through Hermes' supported keyed
+    writer, ``hermes_cli.config_backend.write_config_keys``: one grouped write (a single CAS patch on
+    a remote config backend, key by key on the file backend) that leaves every other key and
+    comment as it is and refuses redacted credential masks. Returns the updates that were sent."""
+    updates = core.config_updates(old, new)
+    if not updates:
+        return updates
     try:
-        from hermes_cli.config import atomic_config_replace
-    except ImportError:
-        atomic_config_replace = None
-    if atomic_config_replace is not None:
-        atomic_config_replace(path, data)
-        return
-    import tempfile
-    import yaml
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="config.", suffix=".tmp", dir=str(path.parent))
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        yaml.safe_dump(data, fh, sort_keys=False, allow_unicode=True)
-    os.replace(tmp, path)
+        from hermes_cli.config_backend import write_config_keys
+    except ImportError as exc:  # never fall back to serializing the whole profile file
+        raise RuntimeError("this Hermes version has no keyed config writer "
+                           "(hermes_cli.config_backend.write_config_keys); update Hermes") from exc
+    write_config_keys(path, updates)
+    return updates
 
 
 def _retirement(provider: str, model: str) -> Optional[dict]:
@@ -481,11 +486,12 @@ def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: st
         try:
             raw = _read_cfg(bot)
             new = core.apply_rule_to_config(raw, rule)
-            if new == raw:
+            if not core.config_updates(raw, new):
                 results.append({"bot": name, "changed": False, "error": ""})
                 continue
-            core.append_backup(_data_dir(), name, raw, reason)
-            _write_cfg(_config_path(bot), new)
+            efforts = core.rule_efforts(rule.get("primary"), core.rule_fallbacks(rule))
+            core.append_backup(_data_dir(), name, raw, reason, efforts)
+            _write_cfg(_config_path(bot), raw, new)
             results.append({"bot": name, "changed": True, "error": ""})
         except Exception as exc:
             log.warning("agent-model: applying rule %s to %s failed: %s", rule.get("id"), name, exc)
@@ -572,13 +578,48 @@ def get_all_usage():
 
 @router.get("/activity")
 def get_activity():
-    """A running turn is an unexpired lease, not a listening gateway."""
+    """A running turn is an unexpired lease, not a listening gateway. ``current`` names the model
+    a running bot is actually on (its live session's latest main-turn model, which may be a
+    fallback or a session ``/model`` switch), when its state database records one."""
     homes, _ = _profile_homes()
     now = time.time()
     # SQLite also sorts malformed text values above every numeric timestamp.
     query = """SELECT 1 FROM session_turn_leases
                WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer') LIMIT 1"""
-    return {"running": [name for name, home in homes.items() if _state_row(home, query, now)]}
+    running = [name for name, home in homes.items() if _state_row(home, query, now)]
+    current = {}
+    for name in running:
+        route = _current_route(homes[name], now)
+        if route:
+            current[name] = route
+    return {"running": running, "current": current}
+
+
+# The live conversation's sessions: the leased root plus compression continuations (a compressed
+# session hands its turn to a child; forks and subagents are separate conversations).
+_LIVE_SESSIONS = """
+    WITH RECURSIVE live(id) AS (
+        SELECT conversation_id FROM session_turn_leases
+        WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer')
+        UNION
+        SELECT s.id FROM sessions s JOIN live l ON s.parent_session_id = l.id
+        JOIN sessions p ON p.id = l.id WHERE p.end_reason = 'compression'
+    )"""
+_CURRENT_FROM_USAGE = _LIVE_SESSIONS + """
+    SELECT u.billing_provider, u.model FROM session_model_usage u JOIN live l ON u.session_id = l.id
+    WHERE u.task = '' AND u.model != '' ORDER BY u.last_seen DESC LIMIT 1"""
+_CURRENT_FROM_SESSION = _LIVE_SESSIONS + """
+    SELECT s.billing_provider, s.model FROM sessions s JOIN live l ON s.id = l.id
+    WHERE s.model IS NOT NULL AND s.model != ''
+    ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC LIMIT 1"""
+
+
+def _current_route(home: Path, now: float) -> Optional[dict]:
+    for query in (_CURRENT_FROM_USAGE, _CURRENT_FROM_SESSION):
+        row = _state_row(home, query, now)
+        if row and isinstance(row[1], str) and row[1].strip():
+            return {"provider": row[0].strip() if isinstance(row[0], str) else "", "model": row[1].strip()}
+    return None
 
 
 def _fallbacks_of(body: dict) -> Any:
@@ -779,4 +820,17 @@ def check(provider: str = Query(""), model: str = Query(""), base_url: str = Que
             fut.result(timeout=CATALOG_WAIT)
         except Exception:
             pass
-    return {"route": route, "health": _health(route)}
+    return {"route": route, "health": _health(route), "efforts": _route_efforts(route)}
+
+
+def _route_efforts(route: dict) -> list[str]:
+    """Thinking levels Hermes offers for this route (its ``/reasoning`` menu), ``none`` first;
+    the full vocabulary when this Hermes cannot say."""
+    levels: tuple = ()
+    try:
+        from agent.reasoning_effort import offered_effort_levels
+        levels = offered_effort_levels(route["provider"], route["model"], route.get("base_url") or None)
+    except Exception:
+        log.debug("agent-model: effort lookup failed for %s", route.get("model"), exc_info=True)
+    out = [lv for lv in core.REASONING_EFFORTS if lv in set(levels or ())]
+    return out or list(core.REASONING_EFFORTS)

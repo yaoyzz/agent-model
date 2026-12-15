@@ -106,11 +106,17 @@ function makeBackend() {
     }
     if (path.startsWith('/check')) {
       const q = new URLSearchParams(path.split('?')[1])
-      return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] } }
+      const efforts = q.get('provider') === 'anthropic' ? ['none', 'low', 'medium', 'high', 'max'] : ['none', 'low', 'medium', 'high']
+      return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] }, efforts }
+    }
+    if (path === '/reorder') {
+      const byId = new Map(rules.map(r => [r.id, r]))
+      rules = body.order.map(id => byId.get(id)).filter(Boolean).concat(rules.filter(r => !body.order.includes(r.id)))
+      return { state: state(), applied: [] }
     }
     throw new Error('404: {"detail":"no route ' + path + '"}')
   }
-  const backend = { calls, handle, snapshot: s => s, activity: () => ({ running: ['alpha'] }), slowState: false, backendVersion: VERSION }
+  const backend = { calls, handle, snapshot: s => s, activity: () => ({ running: ['alpha'], current: { alpha: SOL } }), slowState: false, backendVersion: VERSION }
   backend.usage = () => ({ usage: {
     alpha: { last_7_days: 84210, total: 1320865 },
     default: { last_7_days: 0, total: 999 },
@@ -149,6 +155,7 @@ const chip = (scope, name) => [...scope.querySelectorAll('.bm-chip')].find(c => 
 const card = (container, name) => container.querySelector(`section[aria-label="Rule ${name}"]`)
 
 const usageRows = el => [...el.children].map(child => child.textContent)
+const names = scope => [...scope.querySelectorAll('.bm-chip-name .bm-ellipsis')].map(n => n.textContent)
 
 async function exercise(Page, backend) {
   const container = document.createElement('div')
@@ -200,35 +207,22 @@ async function exercise(Page, backend) {
   assert.ok(chip(unassigned, 'default'))
   assert.ok(chip(smart, 'Alpha Bot'), 'display name used')
 
-  // One opt-in request covers both columns, keyed by profile id rather than display name.
+  // Usage loads with the board (one request for both columns, keyed by profile id). The counts sit
+  // in every chip but stay hidden until that chip is hovered or focused.
   const usageCalls = () => backend.calls.filter(c => c.path.startsWith('/usage'))
   const row = name => chip(container, name).querySelector('.bm-chip-usage')
-  const usage = container.querySelector('.bm-head-actions .bm-search + button')
-  assert.equal(usage.textContent, '', 'only the chart is visible')
-  assert.equal(usage.getAttribute('aria-label'), 'Token usage')
-  assert.equal(usage.title, 'Token usage')
-  const bars = usage.querySelector('svg[aria-hidden="true"] path')
-  assert.equal(bars?.getAttribute('d'), 'M3 13V9 M8 13V3 M13 13V6')
-  assert.equal(bars.getAttribute('stroke-linecap'), 'round')
-  const buttonStyle = window.getComputedStyle(usage)
-  assert.equal(buttonStyle.width, buttonStyle.height)
-  assert.ok(parseFloat(buttonStyle.width) <= 28)
-  assert.equal(usage.nextElementSibling, refreshBtn)
-  assert.equal(usage.getAttribute('aria-pressed'), 'false')
-  assert.equal(container.querySelectorAll('.bm-chip button, .bm-chip-usage').length, 0)
-  assert.equal(usageCalls().length, 0)
-  await act(async () => usage.click())
-  assert.equal(usage.getAttribute('aria-pressed'), 'true')
-  assert.deepEqual(usageCalls().map(c => [c.method, c.path]), [['GET', '/usage/all']])
-  assert.equal(container.querySelector('[role="dialog"]'), null)
+  assert.equal(container.querySelector('.bm-usage, [aria-label="Token usage"]'), null, 'no usage toggle')
+  assert.ok(usageCalls().length >= 1)
+  assert.ok(usageCalls().every(c => c.method === 'GET' && c.path === '/usage/all'))
   assert.equal(container.querySelectorAll('.bm-chip-usage').length, 3)
+  const css = document.getElementById('agent-model-style').textContent
+  assert.match(css, /\.bm-chip:hover \.bm-chip-usage, \.bm-chip:focus-within \.bm-chip-usage \{ opacity: 1; \}/)
   for (const usageBlock of container.querySelectorAll('.bm-chip-usage')) {
-    assert.ok(usageBlock.parentElement.matches('.bm-chip'), 'beside, not beneath, the name and model')
-    assert.ok(usageBlock.nextElementSibling.matches('.bm-move-wrap'))
+    assert.ok(usageBlock.parentElement.matches('.bm-chip'))
     const style = window.getComputedStyle(usageBlock)
-    assert.equal(style.textAlign, 'right')
-    assert.equal(style.whiteSpace, 'nowrap')
-    assert.ok(parseFloat(style.height) <= parseFloat(window.getComputedStyle(usageBlock.nextElementSibling).height))
+    assert.equal(style.opacity, '0', 'hidden until hover')
+    assert.equal(style.position, 'absolute', 'takes no room on the card')
+    assert.equal(style.pointerEvents, 'none')
   }
   assert.deepEqual(usageRows(row('Alpha Bot')), ['7d 84.2k', 'Total 1.3m'])
   assert.deepEqual(usageRows(row('default')), ['7d 0', 'Total 999'])
@@ -236,8 +230,15 @@ async function exercise(Page, backend) {
   const exact = row('Alpha Bot').title
   assert.ok(exact.includes((84210).toLocaleString()) && exact.includes((1320865).toLocaleString()))
   assert.equal(row('Alpha Bot').getAttribute('aria-label'), exact)
+  // Running bots show the model they are on now, not the rule's default.
   assert.ok(chip(smart, 'Alpha Bot').querySelector('.bm-avatar--running'))
-  assert.match(chip(smart, 'Alpha Bot').querySelector('.bm-chip-sub').textContent, /claude-opus-5-5/)
+  const liveSub = chip(smart, 'Alpha Bot').querySelector('.bm-chip-sub')
+  assert.ok(liveSub.matches('.bm-chip-sub--live'))
+  assert.match(liveSub.textContent, /gpt-6\.2-sol/)
+  assert.doesNotMatch(liveSub.textContent, /claude-opus-5-5/)
+  assert.match(chip(smart, 'Alpha Bot').title, /Running now: openai-codex · gpt-6\.2-sol\nDefault: anthropic · claude-opus-5-5/)
+  // Idle bots: busiest over seven days first.
+  assert.deepEqual(names(unassigned), ['beta', 'default'])
   await act(async () => setValue(container.querySelector('.bm-search'), 'beta'))
   assert.equal(container.querySelectorAll('.bm-chip-usage').length, 1)
   assert.deepEqual(usageRows(row('beta')), ['7d 1k', 'Total 2.3b'])
@@ -262,10 +263,7 @@ async function exercise(Page, backend) {
 
   assert.deepEqual(usageRows(row('Alpha Bot')), ['7d 84.2k', 'Total 1.3m'])
   assert.deepEqual(usageRows(row('beta')), ['7d 1k', 'Total 2.3b'])
-  await act(async () => usage.click())
-  assert.equal(usage.getAttribute('aria-pressed'), 'false')
-  assert.equal(container.querySelector('.bm-chip-usage'), null)
-  assert.equal(usageCalls().length, 1)
+  assert.deepEqual(names(container.querySelector('section[aria-label="Unassigned bots"]')), ['Alpha Bot', 'default'], 'running first')
 
   // Create a rule through the editor; the live check flags a retired model.
   const newBtn = [...container.querySelectorAll('button')].find(b => b.textContent.includes('New rule'))
@@ -329,6 +327,12 @@ async function exercise(Page, backend) {
   await act(async () => { setValue(fbInputs(1)[1], '') })   // half-filled entry blocks saving
   assert.equal([...modal.querySelectorAll('button')].find(b => b.textContent === 'Create rule').disabled, true)
   await act(async () => { setValue(fbInputs(1)[1], 'gpt-6.2-sol') })
+  // Thinking level per model: offered levels come from /check for that route.
+  const effortSelect = i => fbBlocks()[i].querySelector('select.bm-effort-select')
+  assert.equal(effortSelect(0).value, '', 'Default keeps the bot\u2019s own setting')
+  await waitFor(() => [...effortSelect(0).options].map(o => o.value).join() === ',none,low,medium,high,max', 'anthropic levels', 4000)
+  assert.deepEqual([...effortSelect(0).options].map(o => o.textContent), ['Default', 'Off', 'Low', 'Medium', 'High', 'Max'])
+  await act(async () => setValue(effortSelect(0), 'high'))
   await act(async () => {
     setValue(inputs[0], 'Legacy')
     setValue(inputs[1], 'openai-codex')
@@ -340,8 +344,9 @@ async function exercise(Page, backend) {
   await act(async () => { create.click() })
   await waitFor(() => card(container, 'Legacy'), 'new rule card')
   const post = backend.calls.find(c => c.path === '/rules' && c.method === 'POST')
-  assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallbacks: [OPUS, SOL] })
+  assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallbacks: [{ ...OPUS, reasoning_effort: 'high' }, SOL] })
   assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-model-label')].map(l => l.textContent), ['Default', 'Fallback 1', 'Fallback 2'])
+  assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-effort')].map(l => l.textContent), ['High'])
   assert.ok(card(container, 'Legacy').querySelector('.bm-model .bm-warn--error'), 'new rule flagged')
   assert.equal(document.querySelector('.bm-modal'), null, 'editor closed')
 
@@ -350,7 +355,8 @@ async function exercise(Page, backend) {
   assert.equal(desc.length, 1, 'description is one paragraph (no extra line)')
   assert.match(desc[0].textContent, /drag a bot onto empty space/i)
   assert.match(desc[0].textContent, /running/i)
-  assert.match(desc[0].textContent, /Token usage.*7.day.*total/i)
+  assert.match(desc[0].textContent, /Hover a bot for its 7-day and total token usage/)
+  assert.match(desc[0].textContent, /reorder rules/i)
   assert.doesNotMatch(desc[0].textContent, /New rule 0/)
 
   // Hovering a rule card or Unassigned is NOT "empty space".
@@ -430,6 +436,8 @@ async function mount(t, backend) {
 
 test('membership lists place every live bot once, preserving order and ignoring stale ids', async t => {
   const backend = makeBackend()
+  backend.activity = () => ({ running: [] })
+  backend.usage = () => ({ usage: {} })
   backend.snapshot = s => {
     s.bots[0].rule_id = 'deleted'
     s.bots[1].rule_id = null
@@ -531,7 +539,7 @@ test('activity polls silently without overlap, clears stale indicators and stops
   t.after(() => assert.equal(tick, null))
 })
 
-test('usage distinguishes loading, missing, zero and errors and ignores late responses after toggling', async t => {
+test('usage distinguishes loading, missing, zero and errors and ignores late responses', async t => {
   const backend = makeBackend()
   backend.snapshot = s => {
     s.bots[2].name = 'b+team & ops'
@@ -541,35 +549,35 @@ test('usage distinguishes loading, missing, zero and errors and ignores late res
   let resolve
   backend.usage = () => new Promise(r => { resolve = r })
   const page = await mount(t, backend)
-  const toggle = () => act(async () => page.querySelector('.bm-usage').click())
+  const refresh = () => act(async () => page.querySelector('.bm-refresh').click())
   const row = label => chip(page, label).querySelector('.bm-chip-usage')
-  await toggle()
+  await waitFor(() => chip(page, 'Research'), 'chips')
   assert.deepEqual(usageRows(row('Research')), ['7d …', 'Total …'])
   assert.match(row('Research').title, /loading/i)
-  await toggle()
-  assert.equal(row('Research'), null)
+  const late = resolve
   backend.usage = () => ({ usage: {
     'b+team & ops': { last_7_days: null, total: 42 },
     default: { last_7_days: 0, total: 0 }
   } })
-  await toggle()
-  await act(async () => resolve({ usage: { default: { last_7_days: 99, total: 100 } } }))
+  await refresh()
+  await act(async () => late({ usage: { default: { last_7_days: 99, total: 100 } } }))
   assert.deepEqual(usageRows(row('Research')), ['7d —', 'Total 42'])
   assert.match(row('Research').title, /Unavailable/)
-  assert.deepEqual(usageRows(row('default')), ['7d 0', 'Total 0'])
+  assert.deepEqual(usageRows(row('default')), ['7d 0', 'Total 0'], 'a superseded response is ignored')
   assert.deepEqual(usageRows(row('Alpha Bot')), ['7d —', 'Total —'])
   assert.equal(page.querySelector('[role="alert"]'), null)
-  await toggle()
   backend.usage = () => { throw new Error('503: {"detail":"Busy"}') }
-  await toggle()
+  await refresh()
   assert.match(page.querySelector('[role="alert"]')?.textContent || '', /token usage.*Busy/i)
   assert.deepEqual(usageRows(row('default')), ['7d —', 'Total —'])
   assert.ok(backend.calls.every(c => c.method === 'GET'))
-  await toggle()
-  assert.equal(page.querySelector('[role="alert"], .bm-chip-usage'), null)
+  backend.usage = () => ({ usage: { default: { last_7_days: 3, total: 4 } } })
+  await refresh()
+  assert.equal(page.querySelector('[role="alert"]'), null)
+  assert.deepEqual(usageRows(row('default')), ['7d 3', 'Total 4'])
 })
 
-test('usage refreshes with visible state polls and manual refresh, never with activity or while off', async t => {
+test('usage refreshes with visible state polls and manual refresh, never with activity', async t => {
   const backend = makeBackend()
   const timers = new Map()
   const capture = (fn, ms) => { timers.set(ms, fn); return ms }
@@ -579,15 +587,11 @@ test('usage refreshes with visible state polls and manual refresh, never with ac
   const calls = () => backend.calls.filter(c => c.path.startsWith('/usage')).length
   const poll = () => act(async () => timers.get(30000)())
   const refresh = () => act(async () => page.querySelector('.bm-refresh').click())
-  const toggle = () => act(async () => page.querySelector('.bm-usage').click())
   const row = () => chip(page, 'default').querySelector('.bm-chip-usage')
   assert.deepEqual([...timers.keys()].sort((a, b) => a - b), [5000, 30000])
-  await poll()
-  await refresh()
-  assert.equal(calls(), 0)
-  await toggle()
+  assert.equal(calls(), 1, 'loaded with the board')
   await act(async () => timers.get(5000)())
-  assert.equal(calls(), 1)
+  assert.equal(calls(), 1, 'activity ticks do not fetch usage')
   let resolve
   backend.usage = () => new Promise(r => { resolve = r })
   await poll()
@@ -599,11 +603,6 @@ test('usage refreshes with visible state polls and manual refresh, never with ac
   assert.deepEqual(usageRows(row()), ['7d 5', 'Total 1k'])
   await act(async () => resolve({ usage: { default: { last_7_days: 4, total: 992 } } }))
   assert.deepEqual(usageRows(row()), ['7d 5', 'Total 1k'], 'an older poll cannot replace newer counts')
-  await toggle()
-  await poll()
-  await refresh()
-  assert.equal(calls(), 3)
-  assert.equal(row(), null)
 })
 
 test('usage rounds to tenths, promotes at the boundary and omits trailing zeroes', async t => {
@@ -614,60 +613,143 @@ test('usage rounds to tenths, promotes at the boundary and omits trailing zeroes
     beta: { last_7_days: 999950000000, total: 1250000000000 }
   } })
   const page = await mount(t, backend)
-  await act(async () => page.querySelector('.bm-usage').click())
+  await waitFor(() => page.querySelector('.bm-chip-usage'), 'chips')
   const text = name => usageRows(chip(page, name).querySelector('.bm-chip-usage'))
   assert.deepEqual(text('default'), ['7d 999.9k', 'Total 1m'])
   assert.deepEqual(text('Alpha Bot'), ['7d 1m', 'Total 1b'])
   assert.deepEqual(text('beta'), ['7d 1t', 'Total 1.3t'])
 })
 
-async function checkUsagePreference(t, backend, getPage, saved) {
-  const page = document.createElement('div')
-  const rootEl = createRoot(page)
-  t.after(async () => { await act(async () => rootEl.unmount()) })
-  const toggle = () => page.querySelector('.bm-usage')
-  const requests = () => backend.calls.filter(c => c.path === '/usage/all').length
-  let revision = 0
-  const reload = () => act(async () => rootEl.render(React.createElement(getPage(), { key: ++revision })))
-  await reload()
-  const initial = requests()
-  assert.equal(toggle().getAttribute('aria-pressed'), 'false')
-  await act(async () => toggle().click())
-  assert.equal(saved(), true, 'save on, not usage data')
-  backend.usage = () => ({ usage: { default: { last_7_days: 11, total: 22 } } })
-  await reload()
-  assert.equal(toggle().getAttribute('aria-pressed'), 'true')
-  assert.equal(requests(), initial + 2, 'fetch fresh counts when restored')
-  assert.deepEqual(usageRows(chip(page, 'default').querySelector('.bm-chip-usage')), ['7d 11', 'Total 22'])
-  await act(async () => toggle().click())
-  assert.equal(saved(), false, 'save explicit off')
-  await reload()
-  assert.equal(toggle().getAttribute('aria-pressed'), 'false')
-  assert.equal(page.querySelector('.bm-chip-usage'), null)
-  assert.equal(requests(), initial + 2)
+function captureActivity(t) {
+  const timers = { tick: null }
+  const set = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms !== 5000) return set(fn, ms)
+    timers.tick = fn
+    return 5000
+  })
+  return () => act(async () => { await timers.tick() })
 }
 
-test('dashboard remembers only the usage preference across reloads', async t => {
+test('agents rank running first, then by 7-day usage, ties and unknown counts last in board order', async t => {
   const backend = makeBackend()
-  await checkUsagePreference(t, backend, () => dashboardPage(backend), () => {
-    assert.equal(window.localStorage.length, 1)
-    const key = window.localStorage.key(0)
-    assert.match(key, /^agent-model[.:]/)
-    return JSON.parse(window.localStorage.getItem(key))
-  })
+  backend.snapshot = s => {
+    s.bots.push({ name: 'gamma', primary: SOL, fallbacks: [] }, { name: 'delta', primary: SOL, fallbacks: [] },
+      { name: 'eps', primary: SOL, fallbacks: [] })
+    s.rules[0].bots = ['alpha', 'gamma', 'delta', 'eps']
+    return s
+  }
+  backend.activity = () => ({ running: ['eps'] })
+  const tick = captureActivity(t)
+  backend.usage = () => ({ usage: {
+    alpha: { last_7_days: 10, total: 10 }, gamma: { last_7_days: 500, total: 500 },
+    delta: { last_7_days: 10, total: 9000 }, eps: { last_7_days: 0, total: 1 },
+    default: { last_7_days: null, total: 5 }, beta: { last_7_days: 7, total: 7 }
+  } })
+  const page = await mount(t, backend)
+  await waitFor(() => names(card(page, 'Smart')).join() === 'eps,gamma,Alpha Bot,delta', 'ranked rule members')
+  assert.deepEqual(names(page.querySelector('.bm-unassigned')), ['beta', 'default'])
+  // A bot that starts running jumps to the top on the next activity poll.
+  backend.activity = () => ({ running: ['delta', 'default'] })
+  await tick()
+  assert.deepEqual(names(card(page, 'Smart')), ['delta', 'gamma', 'Alpha Bot', 'eps'])
+  assert.deepEqual(names(page.querySelector('.bm-unassigned')), ['default', 'beta'])
+  // An idle bot shows its configured default; without a reported current model a running one does too.
+  assert.match(chip(page, 'delta').querySelector('.bm-chip-sub').textContent, /gpt-6\.2-sol/)
+  assert.ok(!chip(page, 'gamma').querySelector('.bm-chip-sub--live'))
 })
 
-test('restricted browser storage leaves the toggle usable in memory', async t => {
-  const deny = () => { throw new Error('Storage disabled') }
-  t.mock.method(window.Storage.prototype, 'getItem', deny)
-  t.mock.method(window.Storage.prototype, 'setItem', deny)
-  const page = await mount(t, makeBackend())
-  const button = page.querySelector('.bm-usage')
-  assert.equal(button.getAttribute('aria-pressed'), 'false')
-  await act(async () => button.click())
-  assert.equal(page.querySelectorAll('.bm-chip-usage').length, 3)
-  await act(async () => button.click())
-  assert.equal(page.querySelector('.bm-chip-usage'), null)
+test('a running bot on a different model drops the rule model\u2019s warning and keeps it in the tooltip', async t => {
+  const backend = makeBackend()
+  backend.activity = () => ({ running: ['beta'], current: { beta: OPUS } })
+  const tick = captureActivity(t)
+  const page = await mount(t, backend)
+  await waitFor(() => chip(page, 'beta')?.querySelector('.bm-chip-sub--live'), 'live model')
+  const beta = chip(page, 'beta')
+  assert.match(beta.querySelector('.bm-chip-sub').textContent, /anthropic · claude-opus-5-5/)
+  assert.equal(beta.querySelector('.bm-chip-sub .bm-warn'), null, 'the retired default is not what runs now')
+  assert.match(beta.title, /Running now: anthropic · claude-opus-5-5\nDefault: openai-codex · gpt-5\.4/)
+  backend.activity = () => ({ running: [] })
+  await tick()
+  assert.equal(chip(page, 'beta').querySelector('.bm-chip-sub--live'), null)
+  assert.match(chip(page, 'beta').querySelector('.bm-chip-sub').textContent, /gpt-5\.4/)
+  assert.ok(chip(page, 'beta').querySelector('.bm-chip-sub .bm-warn'))
+})
+
+test('rule cards reorder by dragging their grip or with arrow keys, and bots still drop onto cards', async t => {
+  const backend = makeBackend()
+  const page = await mount(t, backend)
+  await waitFor(() => card(page, 'Smart'), 'card')
+  // Two more rules: Smart, Fast, Cheap.
+  for (const name of ['Fast', 'Cheap']) {
+    await act(async () => backend.handle('/rules', { method: 'POST', body: { name, primary: SOL, fallbacks: [] } }))
+  }
+  await act(async () => page.querySelector('.bm-refresh').click())
+  await waitFor(() => card(page, 'Cheap'), 'three rules')
+  const order = () => [...page.querySelectorAll('.bm-rules > section')].map(s => s.getAttribute('aria-label').slice(5))
+  assert.deepEqual(order(), ['Smart', 'Fast', 'Cheap'])
+  const grip = name => card(page, name).querySelector('.bm-grip')
+  assert.equal(grip('Smart').getAttribute('draggable'), 'true')
+  assert.equal(grip('Smart').getAttribute('aria-label'), 'Reorder rule Smart')
+  const rect = { left: 0, width: 200, top: 0, height: 100, right: 200, bottom: 100 }
+  for (const name of ['Smart', 'Fast', 'Cheap']) card(page, name).getBoundingClientRect = () => rect
+  const data = new Map()
+  const dataTransfer = { setData: (k, v) => data.set(k, v), getData: k => data.get(k) || '', setDragImage: () => {}, effectAllowed: '', dropEffect: '' }
+
+  // Drag Cheap onto the left half of Smart -> Cheap, Smart, Fast.
+  await act(async () => {
+    fire(grip('Cheap'), 'dragstart', { dataTransfer })
+    assert.equal(data.get('application/x-agent-model-rule'), 'r3')
+    assert.equal(data.has('text/plain'), false, 'a rule drag is never read as a bot name')
+    const over = fire(card(page, 'Smart'), 'dragover', { dataTransfer, clientX: 20 })
+    assert.equal(over.defaultPrevented, true)
+  })
+  assert.ok(card(page, 'Smart').matches('.bm-card--slot-before'))
+  assert.ok(card(page, 'Cheap').matches('.bm-card--lifted'))
+  // Hovering the empty grid with a rule is not "create a rule from a bot".
+  await act(async () => { fire(page.querySelector('.bm-rules'), 'dragover', { dataTransfer }) })
+  assert.equal(page.querySelector('.bm-root--create'), null)
+  await act(async () => {
+    fire(card(page, 'Smart'), 'drop', { dataTransfer, clientX: 20 })
+    fire(grip('Cheap'), 'dragend', { dataTransfer })
+  })
+  assert.deepEqual(order(), ['Cheap', 'Smart', 'Fast'], 'optimistic order')
+  await waitFor(() => backend.calls.some(c => c.path === '/reorder'), 'reorder call')
+  assert.deepEqual(backend.calls.filter(c => c.path === '/reorder').map(c => [c.method, c.body]), [['POST', { order: ['r3', 'r1', 'r2'] }]])
+  assert.equal(page.querySelector('.bm-card--slot-before, .bm-card--slot-after, .bm-card--lifted'), null)
+  assert.equal(backend.calls.filter(c => c.path === '/assign' || c.path === '/rules/from-bot').length, 0)
+
+  // Right half of Fast -> after it.
+  await act(async () => {
+    fire(grip('Cheap'), 'dragstart', { dataTransfer })
+    fire(card(page, 'Fast'), 'dragover', { dataTransfer, clientX: 150 })
+  })
+  assert.ok(card(page, 'Fast').matches('.bm-card--slot-after'))
+  await act(async () => { fire(card(page, 'Fast'), 'drop', { dataTransfer, clientX: 150 }); fire(grip('Cheap'), 'dragend') })
+  await waitFor(() => order().join() === 'Smart,Fast,Cheap', 'after Fast')
+  // Dropping a card on itself does nothing.
+  const reorders = () => backend.calls.filter(c => c.path === '/reorder').length
+  await act(async () => {
+    fire(grip('Smart'), 'dragstart', { dataTransfer })
+    assert.equal(fire(card(page, 'Smart'), 'dragover', { dataTransfer, clientX: 20 }).defaultPrevented, false)
+    fire(grip('Smart'), 'dragend')
+  })
+  assert.equal(reorders(), 2)
+
+  // Keyboard: ArrowRight moves Smart one later, ArrowLeft at the start is a no-op.
+  await act(async () => { fire(grip('Smart'), 'keydown', { key: 'ArrowRight' }) })
+  await waitFor(() => order().join() === 'Fast,Smart,Cheap', 'keyboard move')
+  await act(async () => { fire(grip('Fast'), 'keydown', { key: 'ArrowLeft' }) })
+  assert.equal(reorders(), 3)
+
+  // Bots still drop onto a card after a rule drag.
+  await act(async () => {
+    fire(chip(page, 'beta'), 'dragstart', { dataTransfer })
+    assert.equal(fire(card(page, 'Cheap'), 'dragover', { dataTransfer }).defaultPrevented, true)
+    fire(card(page, 'Cheap'), 'drop', { dataTransfer })
+  })
+  await waitFor(() => chip(card(page, 'Cheap'), 'beta'), 'beta on Cheap')
+  assert.equal(reorders(), 3)
 })
 
 test('dashboard bundle registers and works against the dashboard SDK', async () => {
@@ -699,12 +781,8 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
     let contributions = []
     const disposers = []
     const prefs = new Map()
-    let restricted = false
     plugin.register({
-      get storage() {
-        if (restricted) throw new Error('Storage disabled')
-        return { get: (key, fallback) => prefs.get(key) ?? fallback, set: (key, value) => prefs.set(key, value) }
-      },
+      storage: { get: (key, fallback) => prefs.get(key) ?? fallback, set: (key, value) => prefs.set(key, value) },
       rest: (path, opts) => backend.handle(path, opts),
       onDispose: fn => disposers.push(fn),
       registerMany: list => { contributions = list; return () => {} }
@@ -718,16 +796,8 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
 
     const Page = () => byId.page.render()
     await exercise(Page, backend)
-    await checkUsagePreference(t, backend, () => Page, () => {
-      assert.equal(window.localStorage.length, 0, 'prefer plugin storage')
-      assert.equal(prefs.size, 1)
-      return [...prefs.values()][0]
-    })
-    restricted = true
-    await checkUsagePreference(t, backend, () => Page, () => {
-      assert.equal(window.localStorage.length, 1, 'use web fallback when plugin storage is restricted')
-      return JSON.parse(window.localStorage.getItem(window.localStorage.key(0)))
-    })
+    assert.equal(prefs.size, 0, 'no usage preference is stored any more')
+    assert.equal(window.localStorage.length, 0)
     disposers.forEach(fn => fn())
     assert.equal(document.getElementById('agent-model-style'), null, 'styles removed on dispose')
   } finally {

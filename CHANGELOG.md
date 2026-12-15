@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+- **Ranking:** running agents come first, then the rest by seven-day token usage (most first), in rule cards and in *Unassigned*. Ties and unknown counts keep board order.
+- **Usage on hover:** the usage toggle is gone. Usage loads with the board, and **7d** / **Total** appear only while you hover over or focus an agent card.
+- **Thinking level per model:** every rule model (default and each fallback) has a **Thinking** choice: Default (keep the agent's own setting) or a level Hermes offers for that model. Levels are written to the agent's `agent.reasoning_overrides.<model>`. Hermes applies them to that model, including when a fallback takes over. One model cannot have two levels in the same rule.
+- **Live model:** a running agent's card shows the model its live turn is using (a fallback or a session `/model` switch can differ from the rule), with a green dot. The tooltip shows both. `GET /activity` now also returns `current`.
+- **Reorder rules by dragging** a rule card's grip (⠇) onto another card's left or right half, or with the arrow keys on a focused grip. The order is saved through `POST /reorder`.
+- **Security: backups keep only non-secret routing fields.** Each backup line keeps `provider`, `default`/`model`, `base_url` (without user info, query or fragment), `api_mode` and `context_length` for the model block and for every fallback entry. Inline keys, key pointers, headers and unknown keys are not recorded. Backups also record the previous thinking levels of the models a rule sets.
+- **Security: targeted config writes.** A rule change now sends only the keys it owns (`model.<key>`, `fallback_model` and `agent.reasoning_overrides`) through Hermes' keyed writer `write_config_keys`, as one grouped write. It no longer serializes the whole profile `config.yaml`, so other settings and comments stay exactly as they were. There is no fallback to whole-file writes: on a Hermes without the keyed writer, the change is refused with an error.
+- Documented the cross-profile scope (see README, *Scope and safety*).
+
 ## 0.7.0
 
 - Include live profiles without a group or model rule. Show each agent once, even if a rule reference is stale, and support searches by Hermes bot title or profile ID.
