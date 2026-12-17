@@ -172,7 +172,7 @@ def routes_from_config(raw_cfg: Any) -> tuple[dict, list[dict]]:
         raise ValueError("this bot's model has no provider set; set one (hermes model) or create the rule by hand")
     overrides = reasoning_overrides(cfg)
     return (with_effort(primary, overrides),
-            [with_effort(r, overrides) for r in routes_from_fallback(cfg.get("fallback_model"))])
+            [with_effort(r, overrides) for r in effective_fallbacks(cfg)])
 
 
 def reasoning_overrides(raw_cfg: Any) -> dict:
@@ -204,6 +204,29 @@ def routes_from_fallback(fb: Any) -> list[dict]:
     """Every entry of ``fallback_model`` (a single dict or a chain list), in order."""
     entries = fb if isinstance(fb, list) else [fb]
     return [r for r in (_fallback_entry(e) for e in entries) if r]
+
+
+def _chain_identity(route: dict) -> tuple[str, str, str]:
+    return (str(route.get("provider") or "").lower(), str(route.get("model") or "").lower(),
+            str(route.get("base_url") or "").rstrip("/").lower())
+
+
+def effective_fallbacks(raw_cfg: Any) -> list[dict]:
+    """The fallback chain Hermes actually walks for a config.
+
+    Hermes reads ``fallback_providers`` first (its canonical key, written by ``hermes fallback``)
+    and appends the legacy ``fallback_model`` entries, skipping routes already listed. A bot can
+    therefore carry a chain the rule never wrote; this is what it really falls back to.
+    """
+    cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+    chain: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for key in ("fallback_providers", "fallback_model"):
+        for route in routes_from_fallback(cfg.get(key)):
+            if route.get("provider") and route.get("model") and _chain_identity(route) not in seen:
+                seen.add(_chain_identity(route))
+                chain.append(route)
+    return chain
 
 
 def rule_fallbacks(rule: Optional[dict]) -> list[dict]:
@@ -320,6 +343,10 @@ def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
         cfg["fallback_model"] = fb
     else:
         cfg.pop("fallback_model", None)
+    # Hermes tries ``fallback_providers`` before ``fallback_model``; a leftover chain there would
+    # override the rule's, so the rule's chain must be the only one. An empty list is harmless.
+    if routes_from_fallback(cfg.get("fallback_providers")):
+        cfg.pop("fallback_providers", None)
     want = rule_efforts(rule.get("primary"), rule_fallbacks(rule))
     if want and any(reasoning_overrides(cfg).get(m) != e for m, e in want.items()):
         agent = cfg.get("agent")
@@ -334,7 +361,8 @@ def config_matches_rule(raw_cfg: Any, rule: dict) -> bool:
     primary_ok = _same_route(route_from_model_block(cfg.get("model")), rule.get("primary"))
     have = routes_from_fallback(cfg.get("fallback_model"))
     want = rule_fallbacks(rule)
-    fb_ok = len(have) == len(want) and all(_same_route(a, b) for a, b in zip(have, want))
+    fb_ok = (len(have) == len(want) and all(_same_route(a, b) for a, b in zip(have, want))
+             and not routes_from_fallback(cfg.get("fallback_providers")))
     try:
         efforts = rule_efforts(rule.get("primary"), want)
     except ValueError:
@@ -547,6 +575,8 @@ def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()
     cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
     entry = {"at": _now(), "bot": bot, "reason": reason,
              "model": backup_route(cfg.get("model")), "fallback_model": backup_fallbacks(cfg.get("fallback_model"))}
+    if routes_from_fallback(cfg.get("fallback_providers")):
+        entry["fallback_providers"] = backup_fallbacks(cfg.get("fallback_providers"))
     overrides = reasoning_overrides(cfg)
     levels = {m: (overrides.get(m) if isinstance(overrides.get(m), str) else None) for m in models}
     if levels:
@@ -565,7 +595,8 @@ def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: I
 
 def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
     """Dotted-key updates (``None`` = remove) that turn *old_cfg* into *new_cfg*, limited to what
-    a rule owns: ``model.*``, ``fallback_model`` and ``agent.reasoning_overrides``.
+    a rule owns: ``model.*``, ``fallback_model``, ``fallback_providers`` (only ever removed) and
+    ``agent.reasoning_overrides``.
 
     ``model`` keys are set one by one so unrelated keys in the block stay as they are; a block
     that is not a mapping on either side (or has a dotted key) is replaced as a whole. The
@@ -583,8 +614,9 @@ def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
                     updates[f"model.{key}"] = copy.deepcopy(nm[key]) if key in nm else None
         else:
             updates["model"] = copy.deepcopy(nm)
-    if old.get("fallback_model") != new.get("fallback_model"):
-        updates["fallback_model"] = copy.deepcopy(new.get("fallback_model"))
+    for key in ("fallback_model", "fallback_providers"):
+        if old.get(key) != new.get(key):
+            updates[key] = copy.deepcopy(new.get(key))
     if reasoning_overrides(old) != reasoning_overrides(new):
         updates["agent.reasoning_overrides"] = copy.deepcopy(reasoning_overrides(new)) or None
     return updates
@@ -736,7 +768,7 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         overrides = reasoning_overrides(cfg)
         primary = route_from_model_block(cfg.get("model"))
         primary = with_effort(primary, overrides) if primary else None
-        chain = [with_effort(r, overrides) for r in routes_from_fallback(cfg.get("fallback_model"))]
+        chain = [with_effort(r, overrides) for r in effective_fallbacks(cfg)]
         rule = assigned.get(b["name"])
         bots_out.append({
             **{k: v for k, v in b.items() if k != "path"},

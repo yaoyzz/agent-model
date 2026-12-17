@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: a bot could fall back to models the rule does not list.** Hermes tries `fallback_providers` (written by `hermes fallback add`) before the `fallback_model` chain the rule writes, and the plugin ignored that key. A bot with a leftover `fallback_providers` chain showed as in sync while it used other fallbacks. Applying a rule now removes a non-empty `fallback_providers`, a leftover chain shows ↻ (drift), bot cards and *create rule from bot* show the chain Hermes really uses, and backups record the removed chain.
+
 ## 0.8.0
 
 - **Ranking:** running agents come first, then the rest by seven-day token usage (most first), in rule cards and in *Unassigned*. Ties and unknown counts keep board order.

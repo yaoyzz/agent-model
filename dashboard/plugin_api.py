@@ -2,9 +2,9 @@
 
 Rules live in ``<hermes root>/plugin-data/agent-model/rules.json`` (shared by every profile, because
 bots ARE profiles). Assigning a bot to a rule updates only the keys a rule owns in that profile's
-``config.yaml`` (``model.*``, ``fallback_model`` and ``agent.reasoning_overrides``) through Hermes'
-keyed config writer; the previous routing (non-secret fields only) is appended to
-``backups/<bot>.jsonl`` first.
+``config.yaml`` (``model.*``, ``fallback_model``, a leftover ``fallback_providers`` chain and
+``agent.reasoning_overrides``) through Hermes' keyed config writer; the previous routing
+(non-secret fields only) is appended to ``backups/<bot>.jsonl`` first.
 
 Cross-profile scope: this backend runs in one Hermes process but reads every live profile under
 the Hermes root (config, and ``state.db`` read-only for usage/activity) and, on a rule change,
@@ -455,7 +455,7 @@ def _routes_of(data: dict, bots: list[dict]) -> set[str]:
             cfg = _read_cfg(b)
         except Exception:
             continue
-        for route in [core.route_from_model_block(cfg.get("model"))] + core.routes_from_fallback(cfg.get("fallback_model")):
+        for route in [core.route_from_model_block(cfg.get("model"))] + core.effective_fallbacks(cfg):
             if route and route.get("provider"):
                 providers.add(route["provider"])
     return providers

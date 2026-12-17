@@ -99,6 +99,52 @@ class ApplyTests(unittest.TestCase):
                                                   "fallback_model": [OPUS]}, rule), "list of one == dict")
 
 
+LUNA = {"provider": "openai-codex", "model": "gpt-6-luna"}
+TERRA = {"provider": "openai-codex", "model": "gpt-6.1-terra"}
+
+
+class FallbackProvidersTests(unittest.TestCase):
+    """Hermes reads ``fallback_providers`` first and appends ``fallback_model`` (deduplicated), so a
+    leftover ``fallback_providers`` chain silently overrides the rule's chain."""
+
+    STALE = {"model": {"default": "claude-sonnet-5-5", "provider": "anthropic"},
+             "fallback_providers": [LUNA, TERRA], "fallback_model": LUNA}
+    RULE = {"primary": {"provider": "anthropic", "model": "claude-sonnet-5-5"}, "fallbacks": [LUNA]}
+
+    def test_effective_chain_matches_hermes_merge_order(self):
+        self.assertEqual(core.effective_fallbacks(self.STALE), [LUNA, TERRA])
+        self.assertEqual(core.effective_fallbacks({"fallback_providers": [SOL], "fallback_model": [OPUS, SOL]}),
+                         [SOL, OPUS])
+        self.assertEqual(core.effective_fallbacks({"fallback_providers": [], "fallback_model": [OPUS]}), [OPUS])
+        self.assertEqual(core.effective_fallbacks({}), [])
+
+    def test_leftover_fallback_providers_is_drift(self):
+        self.assertFalse(core.config_matches_rule(self.STALE, self.RULE))
+
+    def test_apply_makes_the_rule_chain_the_only_chain(self):
+        out = core.apply_rule_to_config(self.STALE, self.RULE)
+        self.assertNotIn("fallback_providers", out)
+        self.assertEqual(core.effective_fallbacks(out), [LUNA])
+        self.assertTrue(core.config_matches_rule(out, self.RULE))
+        self.assertIn("fallback_providers", self.STALE, "input must not be mutated")
+        self.assertEqual(core.config_updates(self.STALE, out), {"fallback_providers": None})
+        empty = {**core.apply_rule_to_config({}, self.RULE), "fallback_providers": []}
+        self.assertEqual(core.config_updates(empty, core.apply_rule_to_config(empty, self.RULE)), {},
+                         "an empty fallback_providers list is harmless and left alone")
+
+    def test_bot_chain_and_rule_from_bot_use_the_effective_chain(self):
+        _, chain = core.routes_from_config(self.STALE)
+        self.assertEqual(chain, [LUNA, TERRA])
+        state = core.build_state({"rules": []}, [{"name": "b"}], lambda b: self.STALE,
+                                 lambda r: {"status": "ok", "issues": [], "checked": []})
+        self.assertEqual(state["bots"][0]["fallbacks"], [LUNA, TERRA])
+
+    def test_backup_records_fallback_providers(self):
+        entry = core.backup_entry("b", {**self.STALE, "fallback_providers": [{**LUNA, "api_key": "sk-X"}]}, "r")
+        self.assertEqual(entry["fallback_providers"], [LUNA])
+        self.assertNotIn("fallback_providers", core.backup_entry("b", {"fallback_model": LUNA}, "r"))
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

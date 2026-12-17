@@ -142,6 +142,11 @@ fallback_model:                # the rule's chain, in order; removed if the rule
 A rule with exactly one fallback writes the classic single-entry form
 (`fallback_model: {provider, model}`).
 
+Hermes tries a `fallback_providers:` chain (written by `hermes fallback add`) **before**
+`fallback_model`. If a bot still has entries there, applying the rule removes that key so the
+rule's chain is the only one the bot uses; until then the card shows ↻. An empty
+`fallback_providers: []` is left alone.
+
 Thinking levels the rule sets are merged into `agent.reasoning_overrides`; other models' entries
 and the agent's global `agent.reasoning_effort` are left alone:
 
@@ -171,8 +176,8 @@ of whichever profile started it, but it manages **every** profile under the Herm
 
 Writes to another profile happen only when you assign it to a rule, edit or apply a rule it
 follows, or create a rule from it. The only keys written are `model.<key>` (`default`,
-`provider`, and endpoint keys removed on a provider change), `fallback_model` and
-`agent.reasoning_overrides`. They go through `hermes_cli.config_backend.write_config_keys` as
+`provider`, and endpoint keys removed on a provider change), `fallback_model`,
+`agent.reasoning_overrides`, and the removal of a leftover `fallback_providers` chain. They go through `hermes_cli.config_backend.write_config_keys` as
 one grouped update. On the file backend, every other key and comment stays byte-for-byte the
 same. On a remote config backend, the update is one compare-and-swap patch. The plugin never
 writes a whole `config.yaml`, and it refuses to write on a Hermes without the keyed writer.
@@ -180,7 +185,8 @@ writes a whole `config.yaml`, and it refuses to write on a Hermes without the ke
 **Backups contain no secrets.** Each line in `backups/<bot>.jsonl` records the previous routing
 of the default model and of every fallback entry. It keeps only `provider`, `default`/`model`,
 `base_url` (with user info, query string and fragment removed), `api_mode` and
-`context_length`, plus the previous `reasoning_overrides` of the models the change touches.
+`context_length`, plus the previous `reasoning_overrides` of the models the change touches and
+any `fallback_providers` chain the change removes.
 `api_key`, `api`, `key_env`, headers and any other key are not recorded. Backups are for undoing
 a change by hand, so re-enter credentials from your own store if you restore one.
 
