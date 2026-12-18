@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Fix: the OpenAI Codex model list was incomplete (no `gpt-6.3-astra`).** Hermes fetches the Codex catalog with the one credential it currently selects, and the catalog depends on the account's plan. When that was a Free seat, the editor listed only the luna models and marked the Plus models (Astra, sol, terra) as not offered. The plugin now reads every signed-in Codex account in the credential pool and merges their live catalogs. It only reads the pool: nothing is refreshed or saved, and expired or dead credentials are skipped. Hermes' offline fallback list is never merged into a live answer. With no pool, Hermes' own list is used as before.
+
 - **Fix: a bot could fall back to models the rule does not list.** Hermes tries `fallback_providers` (written by `hermes fallback add`) before the `fallback_model` chain the rule writes, and the plugin ignored that key. A bot with a leftover `fallback_providers` chain showed as in sync while it used other fallbacks. Applying a rule now removes a non-empty `fallback_providers`, a leftover chain shows ↻ (drift), bot cards and *create rule from bot* show the chain Hermes really uses, and backups record the removed chain.
 
 ## 0.8.0

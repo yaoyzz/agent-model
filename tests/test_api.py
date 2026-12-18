@@ -66,6 +66,7 @@ class ApiTests(unittest.TestCase):
         if Path(self.api._hermes_root()).resolve() != self.home.resolve():
             self.fail(f"plugin resolved {self.api._hermes_root()} instead of the temp home; refusing to continue")
         catalogs = {"openai-codex": CODEX_CATALOG, "anthropic": ANTHROPIC_CATALOG}
+        self.real_fetch_catalog = self.api._fetch_catalog
         self.api._fetch_catalog = lambda p: self._fake_catalog(p, catalogs)
         self.api._providers = lambda: [{"id": "anthropic", "label": "Anthropic", "aliases": [], "authenticated": True},
                                        {"id": "openai-codex", "label": "Codex", "aliases": ["codex"], "authenticated": True}]
@@ -656,6 +657,66 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(cat["providers"][0]["default"])
         codex = self.client.get(self.url("/catalog"), params={"provider": "openai-codex"}).json()
         self.assertEqual(codex["models"], ["gpt-6.2-sol", "gpt-6-sol", "gpt-6-luna"])
+
+    def _codex_pool_patches(self, pool, per_token, resolver):
+        """Stub the Codex pool, per-account live catalogs and the single-credential resolver."""
+        return [
+            patch("hermes_cli.auth.read_credential_pool", lambda provider: pool),
+            patch("hermes_cli.auth._codex_access_token_is_expiring", lambda tok, skew: tok.startswith("expired")),
+            patch("hermes_cli.codex_models._fetch_models_from_api",
+                  lambda tok, base_url=None: list(per_token.get(tok, []))),
+            patch("hermes_cli.models.provider_model_ids", lambda provider, **kw: resolver),
+        ]
+
+    def test_codex_catalog_unions_every_pooled_account(self):
+        # The resolver picked a Free seat (luna only); Plus seats in the pool serve the Astra family.
+        free = ["gpt-6-luna", "gpt-5.6-luna"]
+        plus = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"]
+        pool = [
+            {"access_token": "free-tok", "last_status": "ok"},
+            {"access_token": "plus-tok", "last_status": "exhausted"},  # rate-limited, still entitled
+            {"access_token": "dead-tok", "last_status": "dead"},
+            {"access_token": "expired-tok", "last_status": "ok"},
+            {"access_token": "free-tok", "last_status": "ok"},  # duplicate token probed once
+        ]
+        per_token = {"free-tok": free, "plus-tok": plus, "dead-tok": ["gpt-dead"], "expired-tok": ["gpt-expired"]}
+        patches = self._codex_pool_patches(pool, per_token, free)
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        ids = self.real_fetch_catalog("openai-codex")
+        self.assertEqual(ids, plus)
+        self.assertNotIn("gpt-dead", ids)
+        self.assertNotIn("gpt-expired", ids)
+        # Other providers never touch the Codex pool.
+        self.assertEqual(self.real_fetch_catalog("anthropic"), free)
+        self.api._fetch_catalog = self.real_fetch_catalog
+        with self.api._catalog_lock:
+            self.api._catalog_cache.clear()
+        cat = self.client.get(self.url("/catalog"), params={"provider": "openai-codex"}).json()
+        self.assertEqual(cat["models_source"], "live")
+        self.assertIn("gpt-6.3-astra", cat["models"])
+        check = self.client.get(self.url("/check"), params={"provider": "openai-codex", "model": "gpt-6.3-astra"}).json()
+        self.assertEqual(check["health"]["status"], "ok")
+
+    def test_codex_catalog_ignores_curated_fallback_and_keeps_resolver_without_pool(self):
+        from hermes_cli.models_catalog_static import CuratedFallbackModels
+
+        curated = CuratedFallbackModels(["gpt-5.4", "gpt-6-luna"])
+        patches = self._codex_pool_patches([{"access_token": "plus-tok"}], {"plus-tok": ["gpt-6.3-astra"]}, curated)
+        for p in patches:
+            p.start()
+        try:
+            self.assertEqual(self.real_fetch_catalog("openai-codex"), ["gpt-6.3-astra"])
+        finally:
+            for p in patches:
+                p.stop()
+        # No pool (single auth.json login): the resolver's answer is used unchanged.
+        patches = self._codex_pool_patches([], {}, ["gpt-6-sol", "gpt-6-luna"])
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.assertEqual(self.real_fetch_catalog("openai-codex"), ["gpt-6-sol", "gpt-6-luna"])
 
 
 if __name__ == "__main__":

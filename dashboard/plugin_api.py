@@ -302,15 +302,82 @@ _catalog_inflight: dict[str, Future] = {}
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agent-model-catalog")
 
 
+def _codex_pool_catalog() -> list[str]:
+    """Union of the live Codex catalogs of every signed-in ChatGPT account in the credential pool.
+
+    ``provider_model_ids("openai-codex")`` asks the backend with the ONE credential the runtime
+    resolver currently selects. The Codex catalog is account-scoped (a Free seat lists only the
+    luna models; Plus/Pro add sol/terra and the Astra family), so with a mixed pool the editor
+    showed whatever the selected seat happened to be entitled to and hid e.g. ``gpt-6.3-astra``.
+    Read-only: the pool is read from disk, nothing is refreshed or persisted; expired or dead
+    credentials are skipped. Returns ``[]`` when there is no pool or no account answered."""
+    try:
+        from hermes_cli.auth import _codex_access_token_is_expiring, read_credential_pool
+        from hermes_cli.codex_models import _fetch_models_from_api
+    except ImportError:
+        return []
+    try:
+        rows = read_credential_pool("openai-codex")
+    except Exception as exc:
+        log.debug("agent-model: reading the Codex credential pool failed: %s", exc)
+        return []
+    creds: dict[str, Optional[str]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or str(row.get("last_status") or "").lower() == "dead":
+            continue
+        token = str(row.get("access_token") or "").strip()
+        if not token or token in creds:
+            continue
+        try:
+            if _codex_access_token_is_expiring(token, 0):
+                continue
+        except Exception:
+            continue
+        creds[token] = (row.get("base_url") or row.get("inference_base_url") or None)
+    if not creds:
+        return []
+
+    def fetch(item: tuple[str, Optional[str]]) -> list[str]:
+        try:
+            return [str(m) for m in _fetch_models_from_api(item[0], base_url=item[1]) or [] if m]
+        except Exception as exc:
+            log.debug("agent-model: Codex catalog probe failed: %s", exc)
+            return []
+
+    with ThreadPoolExecutor(max_workers=min(4, len(creds)), thread_name_prefix="agent-model-codex") as pool:
+        catalogs = list(pool.map(fetch, creds.items()))
+    # Richest account first so its backend ranking leads; the others only add what it lacks.
+    catalogs.sort(key=len, reverse=True)
+    return list(dict.fromkeys(m for ids in catalogs for m in ids))
+
+
 def _fetch_catalog(provider: str) -> Optional[list[str]]:
     try:
-        from hermes_cli.models import provider_model_ids
+        from hermes_cli.models import normalize_provider, provider_model_ids
     except ImportError:
         return None
     try:
         ids = provider_model_ids(provider)
     except Exception as exc:
         log.debug("agent-model: catalog for %s failed: %s", provider, exc)
+        ids = None
+    try:
+        is_codex = normalize_provider(provider) == "openai-codex"
+    except Exception:
+        is_codex = provider.strip().lower() in ("openai-codex", "codex")
+    if is_codex:
+        pooled = _codex_pool_catalog()
+        if pooled:
+            # Live per-account catalogs win. The resolver's answer only adds anything missing when
+            # it is itself live: its curated offline fallback lists models no account may serve.
+            try:
+                from hermes_cli.models_catalog_static import CuratedFallbackModels
+                offline = isinstance(ids, CuratedFallbackModels)
+            except ImportError:
+                offline = False
+            extra = [] if offline else [str(i) for i in ids or [] if i]
+            ids = list(dict.fromkeys([*pooled, *extra]))
+    if ids is None:
         return None
     ids = [str(i) for i in ids or [] if i]
     with _catalog_lock:
