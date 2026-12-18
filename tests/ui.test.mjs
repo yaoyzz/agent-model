@@ -70,6 +70,7 @@ function makeBackend() {
     if (path === '/activity') return backend.activity()
     if (path === '/usage/all') return backend.usage()
     if (path === '/account-pool') return backend.accounts()
+    if (path === '/account-pool/alias') return backend.alias(body)
     if (path === '/account-pool/delete') return backend.remove(body)
     if (path === '/account-pool/park') return backend.park(body)
     if (path.startsWith('/account-pool/signin/')) return backend.signin(path, body)
@@ -623,6 +624,47 @@ test('account pool is below the board and park/unpark updates without changing r
   assert.ok(card(page, 'Smart'))
 })
 
+test('account alias can be set, cancelled and reset without changing the login', async t => {
+  const backend = makeBackend()
+  const row = { provider: 'anthropic', id: 'a', label: 'Original', status: 'Available', bots: [] }
+  backend.accounts = () => ({ management: false, accounts: [{ ...row }] })
+  backend.alias = body => { row.alias = body.alias || null; return { ok: true } }
+  const page = await mount(t, backend)
+  const edit = name => page.querySelector('[aria-label="Rename ' + name + '"]')
+  const input = () => page.querySelector('[aria-label="Account alias"]')
+  const click = text => act(async () => [...page.querySelectorAll('.bm-modal-foot button')].find(b => b.textContent === text).click())
+  assert.ok(edit('Original'))
+  await act(async () => edit('Original').click())
+  await act(async () => setValue(input(), '  Studio  '))
+  await click('Save')
+  await waitFor(() => edit('Studio'), 'display alias')
+  assert.ok(page.querySelector('[aria-label="Hide Studio"]'))
+  await act(async () => edit('Studio').click())
+  assert.equal(input().value, 'Studio')
+  await click('Cancel')
+  assert.ok(edit('Studio'))
+  await act(async () => edit('Studio').click())
+  await click('Reset to original')
+  await waitFor(() => edit('Original'), 'original restored')
+  assert.deepEqual(backend.calls.filter(c => c.path === '/account-pool/alias').map(c => c.body),
+    ['Studio', ''].map(alias => ({ provider: 'anthropic', id: 'a', alias })))
+})
+
+test('account tokens use the same units as agent cards and distinguish zero from unavailable', async t => {
+  const backend = makeBackend()
+  backend.accounts = () => ({ management: false, accounts: [
+    { provider: 'anthropic', id: 'a', label: 'Work', bots: [], tokens: { last_24_hours: 84210, last_7_days: 1320865 } },
+    { provider: 'openrouter', id: 'b', label: 'Other', bots: [], tokens: { last_24_hours: 0, last_7_days: 2300000000 } },
+    { provider: 'openrouter', id: 'c', label: 'New', bots: [], tokens: null }
+  ] })
+  const page = await mount(t, backend)
+  const stats = [...page.querySelectorAll('.bm-pool-tokens')]
+  assert.deepEqual(stats.map(el => [...el.children].map(c => c.textContent)),
+    [['24h 84.2k', '7d 1.3m'], ['24h 0', '7d 2.3b'], ['24h —', '7d —']])
+  assert.ok(stats[0].title.includes((84210).toLocaleString()))
+  assert.ok(stats[0].title.includes((1320865).toLocaleString()))
+})
+
 test('quota bars distinguish low, empty and unreported balances', async t => {
   const backend = makeBackend()
   backend.accounts = () => ({ management: false, accounts: [
@@ -672,7 +714,7 @@ test('account pool polls without overlap and reflects a new backend ranking', as
     weekly: null, session: null, bots: [] })
   backend.accounts = () => ({ accounts: ['First', 'Second'].map(account), signin: [], management: true })
   const page = await mount(t, backend)
-  const names = () => [...page.querySelectorAll('.bm-pool-identity strong')].map(e => e.textContent)
+  const names = () => [...page.querySelectorAll('.bm-pool-name')].map(e => e.textContent)
   await waitFor(() => names().length === 2, 'account rows')
   assert.deepEqual(names(), ['First', 'Second'])
   backend.accounts = () => new Promise(r => { resolve = r })

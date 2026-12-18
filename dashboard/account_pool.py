@@ -335,12 +335,56 @@ def _prioritize_provider(root, api, provider, model):
                 pool.move_entry(entry_id, index)
 
 
+def _account_tokens(root, now):
+    """Tracked input + output per (provider, original label), by bucket start.
+
+    The companion aggregates every profile/model into `counts` and mirrors calls
+    in `sessions`. Never add the mirror, cached tokens, or quota percentages.
+    """
+    data = _json(root / 'account-pool-tokens.json', 32 << 20)
+    day, week = now - 86400, now - 7 * 86400
+    totals = {}
+
+    def items(node):
+        return node.items() if isinstance(node, dict) else ()
+
+    def add(key, slots):
+        for stamp, counts in items(slots):
+            if not (stamp.isascii() and stamp.isdigit() and len(stamp) <= 12
+                    and isinstance(counts, list) and len(counts) >= 2
+                    and all(type(v) is int and v >= 0 for v in counts[:2])):
+                continue
+            start = int(stamp)
+            if start > now:
+                continue
+            if key not in totals:
+                totals[key] = {'last_24_hours': 0, 'last_7_days': 0}
+            amount = counts[0] + counts[1]
+            if start >= day:
+                totals[key]['last_24_hours'] += amount
+            if start >= week:
+                totals[key]['last_7_days'] += amount
+
+    for provider, labels in items(data.get('counts')):
+        for label, profiles in items(labels):
+            for _, models in items(profiles):
+                for _, slots in items(models):
+                    add((provider, label), slots)
+    # Older trackers can still append separate legacy buckets alongside v2.
+    for provider, labels in items(data.get('buckets')):
+        for label, slots in items(labels):
+            add((provider, label), slots)
+    return totals
+
+
 def inventory(root, live, api, block=None):
     from agent.credential_pool import PooledCredential, _exhausted_until
     from hermes_cli.auth import read_credential_pool
 
     now = time.time()
     active = _tracked_bots(root, live, now)
+    tokens = _account_tokens(root, now)
+    matched = {}
     meta = _json(root / 'account-pool-parking.json', 1 << 20).get('parked', [])
     parked = {(r.get('_provider'), r.get('id')) for r in meta if isinstance(r, dict)
               and isinstance(r.get('_provider'), str) and isinstance(r.get('id'), str)} if isinstance(meta, list) else set()
@@ -370,6 +414,12 @@ def inventory(root, live, api, block=None):
                 else:
                     status, reason = ('Active' if bots else 'Available'), None
                 label = str(entry.label or entry.id)
+                # Tracker labels are not unique IDs. Suppress both totals on a
+                # collision instead of charging the same calls to two accounts.
+                tracker_key = (provider, label)
+                usage = tokens.get(tracker_key)
+                if tracker_key in matched:
+                    matched[tracker_key]['tokens'] = usage = None
                 # Labels are metadata, but never echo an accidentally pasted credential.
                 secrets = (entry.access_token, entry.refresh_token, entry.agent_key)
                 if privacy and '@' in label or any(s and s in label for s in secrets):
@@ -378,7 +428,8 @@ def inventory(root, live, api, block=None):
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
                              'status': status, 'reason': reason, 'weekly': weekly, 'session': session,
                              'cooldown_until': until if status == 'Rate-Limited' and until and until > now else None,
-                             'usage_at': fetched, 'bots': bots})
+                             'usage_at': fetched, 'bots': bots, 'tokens': usage})
+                matched[tracker_key] = rows[-1]
         if requests:
             from agent.account_usage_cache import refresh_account_usage_entries_async
             refresh_account_usage_entries_async(requests)

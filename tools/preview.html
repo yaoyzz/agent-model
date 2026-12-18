@@ -72,7 +72,8 @@
     // Preview fixtures only. Actions below never access the user's Hermes pool.
     let accounts = ['Personal', 'Work'].map((label, i) => ({
       id: 'preview' + i, label, provider: i ? 'anthropic' : SOL.provider, status: i ? 'Available' : 'Active',
-      weekly: { remaining: i ? 64 : 42, reset_at: Date.now() / 1000 + (i ? 86000 : 24000) },
+      tokens: { last_24_hours: i ? 84210 : 1320865, last_7_days: i ? 1320865 : 10765432 },
+      weekly: { remaining: i ? 90 : 42, reset_at: Date.now() / 1000 + (i ? 86000 : 24000) },
       session: { remaining: i ? 12 : 50, reset_at: Date.now() / 1000 + 8300 },
       bots: i ? [] : [{ name: 'planner', model: SOL.model }]
     }))
@@ -82,9 +83,12 @@
       if (path.startsWith('/state')) return state()
       if (path.startsWith('/latest-chat')) throw new Error('Open chats in Hermes, not the preview.')
       if (path === '/account-pool') return { accounts, management: true, signin: [] }
+      if (path === '/account-pool/alias') accounts = accounts.map(a => a.provider === body.provider && a.id === body.id
+        ? { ...a, alias: body.alias || null } : a)
       if (path === '/account-pool/delete') accounts = accounts.filter(a => a.id !== body.id)
       if (path === '/account-pool/park') accounts = accounts.map(a => a.id === body.id
         ? { ...a, status: body.parked ? 'Parked' : 'Available' } : a)
+      if (path.startsWith('/account-pool/')) return { ok: true }
       if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL } }
       if (path === '/reorder') {
         rules = body.order.map(id => rules.find(r => r.id === id)).filter(Boolean)

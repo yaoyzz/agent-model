@@ -113,6 +113,19 @@ try {
       bars.some(b => b.h !== 4 || b.w < 60 || b.error > 1 || !b.painted))) {
       throw new Error('Quota layout at ' + width + ': ' + JSON.stringify(metrics))
     }
+    const colors = await evaluate(`(() => {
+      const ctx = document.createElement('canvas').getContext('2d')
+      return Object.fromEntries(Array.from(document.querySelectorAll('.bm-meter'), m => {
+        ctx.fillStyle = getComputedStyle(m.firstElementChild).color
+        ctx.fillRect(0, 0, 1, 1)
+        return [m.getAttribute('aria-valuenow'), [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3)]
+      }))
+    })()`)
+    const [low, mid, high] = [colors[12], colors[50], colors[90]]
+    if (!(low[0] > low[1] * 1.5 && mid[0] > mid[1] && mid[1] > mid[2] && high[1] > high[0] * 1.5)) {
+      throw new Error('Expected red, amber, green quota fills: ' + JSON.stringify(colors))
+    }
+    console.log('PASS quota colors at ' + width + 'px: ' + JSON.stringify(colors))
     console.log('PASS provider logos and quota bars at ' + width + 'px')
   }
   await send('Emulation.clearDeviceMetricsOverride')

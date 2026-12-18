@@ -1325,9 +1325,22 @@ function createAgentModelApp(env) {
         paths.map((d, i) => h('path', { key: i, d }))) : (label || '?').slice(0, 2).toUpperCase())
   }
 
+  function AccountTokens({ tokens }) {
+    const day = tokenCount(tokens?.last_24_hours)
+    const week = tokenCount(tokens?.last_7_days)
+    const detail = 'Tracked tokens · Last 24 hours: ' + day.exact + ' · Last 7 days: ' + week.exact
+    return h('small', { className: 'bm-pool-tokens bm-muted', title: detail, role: 'group', 'aria-label': detail },
+      h('span', null, '24h ', h('strong', null, day.short)), h('span', null, '7d ', h('strong', null, week.short)))
+  }
+
   function AccountQuota({ name, quota }) {
     const left = Number.isFinite(quota?.remaining) ? Math.max(0, Math.min(100, quota.remaining)) : null
-    return h('div', { className: 'bm-pool-quota', 'data-level': left === null ? 'unknown' : left === 0 ? 'empty' : left < 15 ? 'low' : 'normal' },
+    // Shift from green through amber to red as the remaining quota falls.
+    const ink = left === null ? undefined : left >= 50
+      ? `color-mix(in srgb, var(--bm-ok-c) ${2 * (left - 50)}%, var(--bm-warn-c))`
+      : `color-mix(in srgb, var(--bm-err-c) ${100 - 2 * left}%, var(--bm-warn-c))`
+    return h('div', { className: 'bm-pool-quota', style: { '--ink': ink },
+      'data-level': left === null ? 'unknown' : left === 0 ? 'empty' : left < 15 ? 'low' : 'normal' },
       h('span', { className: 'bm-muted' }, name), h('strong', null, left === null ? '—' : left + '%'),
       left !== null ? h('span', { className: 'bm-meter', role: 'progressbar', 'aria-label': name,
         'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': left },
@@ -1336,6 +1349,24 @@ function createAgentModelApp(env) {
   }
 
   const accountKey = row => row.provider + ':' + row.id
+
+  function RenameAccount({ row, onClose, onSave, busy, error }) {
+    const [value, setValue] = useState(row.alias || '')
+    const save = () => { if (!busy) onSave(value.trim()) }
+    return h(Modal, {
+      title: 'Rename account', onClose: () => { if (!busy) onClose() },
+      footer: [
+        row.alias ? h(Btn, { key: 'reset', variant: 'ghost', disabled: busy, onClick: () => onSave('') }, 'Reset to original') : null,
+        h(Btn, { key: 'cancel', variant: 'ghost', disabled: busy, onClick: onClose }, 'Cancel'),
+        h(Btn, { key: 'save', variant: 'primary', disabled: busy || value.trim() === (row.alias || ''), onClick: save }, 'Save')
+      ]
+    }, h('form', { onSubmit: e => { e.preventDefault(); save() } },
+      h('label', { className: 'bm-field' }, h('span', null, 'Account alias'),
+        h('input', { className: 'bm-input', 'aria-label': 'Account alias', maxLength: 64, autoFocus: true,
+          value, placeholder: row.label, onChange: e => setValue(e.target.value) })),
+      h('small', { className: 'bm-muted' }, 'Original: ', row.label),
+      error ? h('p', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null))
+  }
 
   function AccountPool({ bots }) {
     const [hidden, setHidden] = useState(() => {
@@ -1376,13 +1407,19 @@ function createAgentModelApp(env) {
       return () => { mounted.current = false; window.clearInterval(timer) }
     }, [load])
     const [deleting, setDeleting] = useState(null)
-    const change = async (row, remove = false) => {
+    const [renaming, setRenaming] = useState(null)
+    const [aliasError, setAliasError] = useState('')
+    const change = async (row, operation = 'park', alias) => {
       if (mutating.current) return
       mutating.current = true
       setBusy(true)
       try {
         const account = { provider: row.provider, id: row.id }
-        if (remove) {
+        if (operation === 'alias') {
+          setAliasError('')
+          await poolPost('/alias', { ...account, alias })
+          setRenaming(null)
+        } else if (operation === 'delete') {
           setDeleting(null)
           await poolPost('/delete', { ...account, confirm: true })
         } else await poolPost('/park', { ...account, parked: row.status !== 'Parked' })
@@ -1390,7 +1427,7 @@ function createAgentModelApp(env) {
         mutating.current = false
         await load()
       } catch (e) {
-        if (mounted.current) setError(errorText(e))
+        if (mounted.current) (operation === 'alias' ? setAliasError : setError)(errorText(e))
       } finally {
         mutating.current = false
         if (mounted.current) setBusy(false)
@@ -1416,35 +1453,44 @@ function createAgentModelApp(env) {
             const key = accountKey(row)
             const masked = hidden.has(key)
             if (masked && !reveal) return null
-            const eye = (masked ? 'Show ' : 'Hide ') + row.label
+            const name = row.alias || row.label
+            const eye = (masked ? 'Show ' : 'Hide ') + name
             const action = row.status === 'Parked' ? 'Unpark' : 'Park'
             return h('li', { className: 'bm-pool-row', key },
-              h('div', { className: 'bm-pool-identity' }, h(ProviderMark, { provider: row.provider }), h('strong', null, row.label),
+              h('div', { className: 'bm-pool-identity' }, h(ProviderMark, { provider: row.provider }),
+                h('button', { type: 'button', className: 'bm-pool-name', disabled: busy, 'aria-label': 'Rename ' + name,
+                  title: 'Rename account', onClick: () => { setAliasError(''); setRenaming(row) } },
+                  h('strong', null, name),
+                  h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
+                    h('path', { d: 'M4 16L16 4a3 3 0 0 1 4 4L8 20l-5 1zM14 6l4 4' }))),
                 h('span', { className: 'bm-pool-status', 'data-status': row.status }, row.status),
+                h(AccountTokens, { tokens: row.tokens }),
                 row.reason || row.cooldown_until ? h('small', { className: 'bm-muted' }, row.reason || ('Retry after ' + resetText(row.cooldown_until))) : null),
               h(AccountQuota, { name: 'Session left', quota: row.session }), h(AccountQuota, { name: 'Weekly left', quota: row.weekly }),
               h('div', { className: 'bm-pool-bots' }, row.bots.map(b =>
                 h('small', { key: b.name + ':' + b.model }, (identities.get(b.name) || b.name) + ' · ' + b.model))),
               h('div', { className: 'bm-pool-actions' },
                 h(Btn, { disabled: !data.management || busy, title: data.management_note || action,
-                  onClick: () => change(row), 'aria-label': action + ' ' + row.label }, action),
+                  onClick: () => change(row), 'aria-label': action + ' ' + name }, action),
                 h(Btn, { variant: 'ghost', title: eye, 'aria-label': eye, onClick: () => toggleHidden(key) },
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M2 12Q12 -3 22 12Q12 27 2 12Z' }), h('circle', { cx: 12, cy: 12, r: 3 }),
                     masked ? h('path', { d: 'M3 3L21 21' }) : null)),
                 h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: !data.management || busy,
-                  title: data.management_note || 'Delete account', 'aria-label': 'Delete ' + row.label, onClick: () => setDeleting(row) },
+                  title: data.management_note || 'Delete account', 'aria-label': 'Delete ' + name, onClick: () => setDeleting(row) },
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7' })))))
           })),
+      renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
+        onSave: alias => change(renaming, 'alias', alias) }) : null,
       deleting ? h(Modal, {
         title: 'Delete account?', onClose: () => setDeleting(null),
         footer: [
           h(Btn, { key: 'cancel', variant: 'ghost', onClick: () => setDeleting(null) }, 'Cancel'),
           h(Btn, { key: 'delete', variant: 'danger', disabled: busy || !data.management,
-            onClick: () => change(deleting, true) }, 'Delete')
+            onClick: () => change(deleting, 'delete') }, 'Delete')
         ]
-      }, h('p', null, 'Remove ', h('strong', null, deleting.label), ' (', deleting.provider, ' · ', deleting.id,
+      }, h('p', null, 'Remove ', h('strong', null, deleting.alias || deleting.label), deleting.alias ? ' · ' + deleting.label : '', ' (', deleting.provider, ' · ', deleting.id,
         ') from the shared Hermes pool? This affects all agents using it. You may need to sign in again.')) : null,
       add ? h(AddAccount, { options: add, onClose: () => setAdd(null), onAdded }) : null)
   }
@@ -1989,17 +2035,23 @@ const AGENT_MODEL_CSS = `
 .bm-pool-actions .bm-btn { padding: 3px 6px; min-height: 26px; font-size: 12px; }
 .bm-pool-actions .bm-trash:hover { color: var(--bm-err-c); }
 .bm-pool-row strong { font-weight: 600; }
+.bm-pool-name { display: inline-flex; align-items: center; text-align: left; min-width: 0; max-width: 100%; gap: 4px; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
+.bm-pool-tokens { display: flex; flex: 0 0 100%; flex-wrap: wrap; column-gap: 12px; font-variant-numeric: tabular-nums; }
+.bm-pool-tokens span { white-space: nowrap; }
+.bm-pool-tokens strong { color: var(--bm-fg); }
+.bm-pool-name svg { flex: none; color: var(--bm-muted); }
+.bm-pool-name:is(:hover,:focus-visible) strong { text-decoration: underline; }
 .bm-pool-row small, .bm-pool-row .bm-muted { font-size: 11px; }
 .bm-provider-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; font-size: 10px; font-weight: 700; }
 .bm-provider-mark svg { width: 100%; height: 100%; }
-.bm-pool-quota { --ink: var(--bm-fg); --tip: light-dark(var(--ink), #fff); font-variant-numeric: tabular-nums; }
-.bm-pool-quota[data-level="low"] { --ink: var(--bm-warn-c); --tip: var(--ink); }
-.bm-pool-quota[data-level="empty"] { --ink: var(--bm-err-c); --tip: var(--ink); }
-.bm-pool-quota strong { margin-left: auto; color: var(--ink); }
+.bm-pool-quota { --ink: var(--bm-fg); --tip: color-mix(in srgb, var(--ink) 75%, white); font-variant-numeric: tabular-nums; }
+.bm-pool-quota[data-level="empty"] .bm-meter { background: color-mix(in srgb, var(--bm-err-c) 24%, transparent); }
+.bm-pool-quota strong { margin-left: auto; }
+.bm-pool-quota:is([data-level="low"],[data-level="empty"]) strong { color: var(--bm-err-c); }
 .bm-pool-quota small { flex-basis: 100%; }
 .bm-meter { flex: 0 0 100%; height: 4px; margin: 2px 0; border-radius: 2px; background: color-mix(in srgb, var(--bm-fg) 9%, transparent); box-shadow: inset 0 1px 0 #0001; }
-.bm-meter > span { display: block; height: 100%; position: relative; border-radius: inherit;
-  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 72%, transparent) calc(100% - 18px), var(--ink) calc(100% - 3px), var(--tip)); }
+.bm-meter > span { color: var(--ink); display: block; height: 100%; position: relative; border-radius: inherit;
+  background: linear-gradient(90deg, color-mix(in srgb, currentColor 85%, transparent) calc(100% - 18px), currentColor calc(100% - 3px), var(--tip)); }
 .bm-meter > span::after { content: ''; position: absolute; right: 0; width: min(14px,100%); height: 100%; border-radius: inherit; box-shadow: 5px 0 9px -2px color-mix(in srgb, var(--ink) 35%, transparent); }
 @media (prefers-reduced-motion: no-preference) { .bm-meter > span { transition: width 320ms ease-out; } }
 .bm-pool-status { padding: 0 5px; border: 1px solid var(--bm-border); border-radius: 10px; font-size: 11px; color: var(--bm-muted); }

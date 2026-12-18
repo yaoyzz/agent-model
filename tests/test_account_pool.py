@@ -206,6 +206,68 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(choose(8, None), ['fast', 'slow'])
         self.assertEqual(choose(3, 60, exhausted=True), ['fast', 'slow'])
 
+    def test_account_alias_is_display_only_and_resets_by_exact_id(self):
+        for provider in ('openrouter', 'test-provider'):
+            auth.write_credential_pool(provider, [
+                {'id': name, 'label': 'Original', 'source': 'manual', 'access_token': 'fixture-' + name}
+                for name in ('a', 'b')])
+        old = auth.read_credential_pool('openrouter')
+        path = '/account-pool/alias'
+        body = {'id': 'a', 'provider': 'openrouter', 'alias': '  Studio  '}
+        for bad in (None, 12, 'test\nname', 'x' * 65):
+            self.assertEqual(self.client.post(path, json={**body, 'alias': bad}).status_code, 400)
+        self.assertEqual(self.client.post(path, json={**body, 'id': '1'}).status_code, 404)
+        self.assertEqual(self.client.post(path, json=body).status_code, 200)
+        def rows():
+            return {(r['provider'], r['id']): (r['label'], r.get('alias'))
+                    for r in self.client.get('/account-pool').json()['accounts']}
+        result = rows()
+        self.assertEqual(result['openrouter', 'a'], ('Original', 'Studio'))
+        self.assertEqual(result['openrouter', 'b'], ('Original', None))
+        self.assertEqual(result['test-provider', 'a'], ('Original', None))
+        self.assertEqual(self.client.post(path, json={**body, 'alias': ''}).status_code, 200)
+        self.assertEqual(rows()['openrouter', 'a'], ('Original', None))
+        self.assertEqual(old, auth.read_credential_pool('openrouter'))
+
+    def test_account_tokens_roll_by_tracker_label_not_alias_or_profile(self):
+        import json
+        now = 1900000800
+        label = 'work@example.test'
+        self.home.joinpath('account-pool.json').write_text('{"mask_emails": true}', encoding='utf-8')
+        for provider in ('openrouter', 'other'):
+            auth.write_credential_pool(provider, [
+                {'id': id_, 'label': name, 'source': 'manual', 'access_token': 'fixture-' + id_}
+                for id_, name in [('a', label), ('b', 'Studio'), ('c', 'Duplicate'), ('d', 'Duplicate')]])
+        self.client.post('/account-pool/alias', json={'provider': 'openrouter', 'id': 'a', 'alias': 'Studio'})
+        path = self.home / 'account-pool-tokens.json'
+        def inventory():
+            with patch.object(self.api.account_pool.time, 'time', return_value=now):
+                res = self.client.get('/account-pool')
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertNotIn(label, res.text)
+            return {(r['provider'], r['id']): r.get('tokens') for r in res.json()['accounts']}
+        self.assertIsNone(inventory()['openrouter', 'a'])
+        recent = {str(now - 900): [80000, 4000, 9000, 300, 2], str(now - 86400): [100, 10],
+                  str(now - 86400 * 7): [500, 100], str(now - 86400 * 8): [800, 900],
+                  str(now + 900): [5000, 1000], 'bad': [0, 10], str(now): [None, 9]}
+        data = {'version': 2, 'bucket': 900, 'counts': {
+            'openrouter': {label: {'default': {'m1': recent, 'm2': {str(now): [10, 20]}},
+                                   'alpha': {'m1': {str(now): [60, 10]}}},
+                           'Studio': {'alpha': {'m1': {str(now - 172800): [11, 2]}}},
+                           'Duplicate': {'alpha': {'m1': {str(now): [13, 9]}}}},
+            'other': {label: {'default': {'m1': {str(now): [20, 1]}}}}},
+            'buckets': {'openrouter': {label: {str(now - 172800): [200, 1]}}},
+            'sessions': {'openrouter': {'default': {'sid': {'m1': recent}}}}}
+        path.write_text(json.dumps(data), encoding='utf-8')
+        rows = inventory()
+        self.assertEqual(rows['openrouter', 'a'], {'last_24_hours': 84210, 'last_7_days': 85011})
+        self.assertEqual(rows['openrouter', 'b'], {'last_24_hours': 0, 'last_7_days': 13})
+        self.assertIsNone(rows['openrouter', 'c'])
+        self.assertIsNone(rows['openrouter', 'd'])
+        self.assertEqual(rows['other', 'a'], {'last_24_hours': 21, 'last_7_days': 21})
+        path.write_text('{bad', encoding='utf-8')
+        self.assertIsNone(inventory()['openrouter', 'a'])
+
     def test_running_turn_is_joined_by_exact_pool_entry_id_and_model(self):
         import json
         now = time.time()

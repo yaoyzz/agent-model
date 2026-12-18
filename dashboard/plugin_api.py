@@ -29,6 +29,7 @@ Routes
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -737,6 +738,52 @@ def _pool_files():
     return data / 'account-pool-held.json', data / 'account-pool-signin.json'
 
 
+# Display aliases are plugin metadata, not credential labels. The companion's
+# token history must continue to use the original label, even after a rename.
+_ALIAS_LOCK = threading.Lock()
+
+
+def _aliases():
+    path = _data_dir() / 'account-aliases.json'
+    if not path.exists():
+        return {}
+    if _linked(path) or path.stat().st_size > 1 << 20:
+        raise ValueError('invalid aliases file')
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+        raise ValueError('invalid account aliases')
+    return data
+
+
+def _save_alias(provider, entry_id, alias):
+    with _ALIAS_LOCK:
+        values = _aliases()
+        key = f'{provider}:{entry_id}'
+        if alias:
+            values[key] = alias
+        elif values.pop(key, None) is None:
+            return
+        core._atomic_write_json(_data_dir() / 'account-aliases.json', values)
+
+
+@router.post('/account-pool/alias')
+def set_account_alias(body: dict = Body(...)):
+    provider, entry_id, alias = (body.get(k) for k in ('provider', 'id', 'alias'))
+    if (not isinstance(provider, str) or not account_pool.PROVIDER.fullmatch(provider)
+            or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
+            or not isinstance(alias, str) or len(alias) > 64 or not alias.isprintable()):
+        raise HTTPException(400, 'Choose an account and a single-line alias of up to 64 characters.')
+    try:
+        from hermes_cli.auth import read_credential_pool
+        with account_pool.home_scope(_hermes_root()):
+            if not any(r.get('id') == entry_id for r in read_credential_pool(provider) if isinstance(r, dict)):
+                raise HTTPException(404, 'Account no longer exists.')
+        _save_alias(provider, entry_id, alias.strip())
+    except (OSError, ValueError):
+        raise HTTPException(409, 'Could not save the account alias.') from None
+    return {'ok': True}
+
+
 @router.get('/account-pool')
 def get_account_pool():
     homes, _ = _profile_homes()
@@ -754,7 +801,15 @@ def get_account_pool():
                 account_pool.reconcile_signins(api, root, _pool_files()[1])
             except (Exception, SystemExit):
                 log.warning('agent-model: could not reconcile abandoned sign-ins')
-        return account_pool.inventory(root, live, api, block)
+        result = account_pool.inventory(root, live, api, block)
+        try:
+            aliases = _aliases()
+        except (OSError, ValueError):
+            aliases = {}
+            log.warning('agent-model: account aliases unavailable')
+        for row in result['accounts']:
+            row['alias'] = aliases.get(f"{row['provider']}:{row['id']}")
+        return result
     except (Exception, SystemExit):
         raise HTTPException(503, 'Could not read the Hermes account pool.') from None
 
@@ -781,6 +836,10 @@ def delete_account(body: dict = Body(...)):
     if error:
         status, message = _PARK_ERRORS.get(error, (409, 'Account changed. Refresh the pool.'))
         raise HTTPException(status, message)
+    try:
+        _save_alias(provider, entry_id, '')
+    except (OSError, ValueError):
+        log.warning('agent-model: could not clear a deleted account alias')
     return {'ok': True}
 
 

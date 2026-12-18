@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Rename or reset shared account display names without changing tracker labels or logins.
+- Show per-account 24h and 7d input + output tokens in compact units. Remaining quota bars shift from green through amber to red.
+
 - Prefer higher session headroom for new picks below 15% remaining. Existing conversations are not moved.
 - Rules can leave compaction unchanged or choose Hermes or provider-managed compaction.
 - Account Pool shows provider marks, session first and weekly second, with remaining-quota bars styled after Token Monitor.
