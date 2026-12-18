@@ -3,7 +3,7 @@
 Rules live in ``<hermes root>/plugin-data/agent-model/rules.json`` (shared by every profile, because
 bots ARE profiles). Assigning a bot to a rule updates only the keys a rule owns in that profile's
 ``config.yaml`` (``model.*``, ``fallback_model``, a leftover ``fallback_providers`` chain and
-``agent.reasoning_overrides``) through Hermes' keyed config writer; the previous routing
+``agent.reasoning_overrides``, plus opt-in compression keys) through Hermes' keyed config writer; the previous routing
 (non-secret fields only) is appended to ``backups/<bot>.jsonl`` first.
 
 Cross-profile scope: this backend runs in one Hermes process but reads every live profile under
@@ -559,7 +559,7 @@ def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: st
                 results.append({"bot": name, "changed": False, "error": ""})
                 continue
             efforts = core.rule_efforts(rule.get("primary"), core.rule_fallbacks(rule))
-            core.append_backup(_data_dir(), name, raw, reason, efforts)
+            core.append_backup(_data_dir(), name, raw, reason, efforts, rule.get("compaction", "default"))
             _write_cfg(_config_path(bot), raw, new)
             results.append({"bot": name, "changed": True, "error": ""})
         except Exception as exc:
@@ -637,6 +637,29 @@ def get_usage(bot: str):
     if bot not in homes:
         raise HTTPException(status_code=404, detail="unknown bot")
     return _profile_usage(homes[bot], time.time())
+
+
+@router.get('/latest-chat')
+def latest_chat(bot: str):
+    home = _profile_homes()[0].get(bot)
+    if home is None:
+        raise HTTPException(404, 'Unknown agent.')
+    # Bot Chat is intentionally hidden from the regular session list. Follow its
+    # compression children, but never open a hidden internal job or a fork as Bot Chat.
+    query = """WITH RECURSIVE bot_chat(id) AS (
+        SELECT id FROM sessions WHERE title = 'Bot Chat' AND hidden = 1
+        UNION
+        SELECT s.id FROM sessions s JOIN bot_chat b ON s.parent_session_id = b.id
+        JOIN sessions p ON p.id = b.id WHERE p.end_reason = 'compression'
+    ) SELECT id, id IN bot_chat FROM sessions
+      WHERE source IN ('local','desktop','gui','cli','tui','web','webchat','dashboard')
+        AND NOT archived AND (NOT hidden OR id IN bot_chat) AND message_count > 0
+        AND started_at <= ?
+      ORDER BY COALESCE(last_activity_at, started_at) DESC, started_at DESC, id DESC LIMIT 1"""
+    row = _state_row(home, query, time.time())
+    if not row:
+        raise HTTPException(404, 'No recent chat available for this agent.')
+    return {'id': row[0], 'bot_chat': bool(row[1])}
 
 
 @router.get("/usage/all")
@@ -741,6 +764,24 @@ _PARK_ERRORS = {
     'last': (409, 'This is the only usable account for its provider. Add or unpark another account first.'),
     'not-parked': (409, 'This account is not parked. Refresh and try again.'),
 }
+
+
+@router.post('/account-pool/delete')
+def delete_account(body: dict = Body(...)):
+    provider, entry_id = body.get('provider'), body.get('id')
+    if (not isinstance(provider, str) or not account_pool.PROVIDER.fullmatch(provider)
+            or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
+            or body.get('confirm') is not True):
+        raise HTTPException(400, 'Choose an account and confirm removal.')
+    api = _pool_backend(required=True)
+    try:
+        error = account_pool.delete_account(api, provider, entry_id, _pool_files()[0])
+    except (Exception, SystemExit):
+        raise HTTPException(409, 'Could not verify account removal. Refresh the pool before retrying.') from None
+    if error:
+        status, message = _PARK_ERRORS.get(error, (409, 'Account changed. Refresh the pool.'))
+        raise HTTPException(status, message)
+    return {'ok': True}
 
 
 @router.post('/account-pool/park')
@@ -856,7 +897,7 @@ def create_rule(body: dict = Body(...)):
     with core.RuleStore._lock:
         data = store.load()
         try:
-            store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body))
+            store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body), body.get("compaction", "default"))
         except ValueError as exc:
             _bad_request(exc)
         store.save(data)
@@ -895,7 +936,7 @@ def update_rule(rule_id: str, body: dict = Body(...)):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
-        patch = {k: body[k] for k in ("name", "primary") if k in body}
+        patch = {k: body[k] for k in ("name", "primary", "compaction") if k in body}
         if "fallbacks" in body or "fallback" in body:
             patch["fallbacks"] = _fallbacks_of(body)
         try:
@@ -906,7 +947,7 @@ def update_rule(rule_id: str, body: dict = Body(...)):
             _bad_request(exc)
         store.save(data)
         applied = []
-        if ("primary" in patch or "fallbacks" in patch) and rule["bots"]:
+        if patch.keys() & {"primary", "fallbacks", "compaction"} and rule["bots"]:
             applied = _apply_rule(rule, list(rule["bots"]), _bots_by_name(), f"rule {rule['name']} edited")
         return _mutation_response(data, applied)
 

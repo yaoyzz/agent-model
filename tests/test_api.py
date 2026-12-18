@@ -451,19 +451,47 @@ class ApiTests(unittest.TestCase):
     def _alpha_with_secrets(self):
         text = ("# alpha profile - keep this comment\n"
                 "model:\n  default: claude-sonnet-5-5\n  provider: anthropic\n  max_tokens: 4096\n"
-                "  api_key: sk-ALPHA-INLINE-SECRET\n"
+                "  api_key: «redacted:sk-…»\n"
                 "fallback_model:\n"
                 "  - provider: custom\n    model: local-llm\n"
-                "    base_url: https://u:sk-FB-PASS@llm.internal/v1?token=sk-FB-QUERY\n"
+                "    base_url: https://u:***@llm.internal/v1?token=sk-FB-QUERY\n"
                 "    api_key: sk-FB-INLINE\n    key_env: ALPHA_FB_KEY\n"
                 "  - provider: openai-codex\n    model: gpt-5.4\n"
                 "# agent settings - keep this one too\n"
                 "agent:\n  max_turns: 77\n  reasoning_effort: low\n  reasoning_overrides:\n    some.other-model: max\n"
-                "providers:\n  custom:\n    api_key: sk-PROVIDER-SECRET\n"
+                "providers:\n  custom:\n    api_key: «redacted:sk-…»\n"
                 "toolsets: [web, terminal]\n"
                 "display:\n  skin: mono\n")
         _write(self.home / "profiles" / "alpha" / "config.yaml", text)
         return text
+
+    def test_rule_compaction_modes(self):
+        path = self.home / 'profiles' / 'beta' / 'config.yaml'
+        with path.open('a', encoding='utf-8') as stream:
+            stream.write('compression:\n  threshold: 0.64\n  enabled: false\n  codex_responses_native: auto\n')
+        body = {'name': 'Context', 'primary': {'provider': 'openai-codex', 'model': 'gpt-6.2-sol'}, 'compaction': 'hermes'}
+        rule = self.client.post(self.url('/rules'), json=body).json()['state']['rules'][0]
+        self.assertEqual(rule['compaction'], 'hermes')
+        self.client.post(self.url('/assign'), json={'bot': 'beta', 'rule_id': rule['id']})
+        self.assertEqual(self.raw('beta')['compression'], {'enabled': True, 'threshold': 0.64,
+            'codex_responses_native': False, 'codex_app_server_auto': 'hermes'})
+        route = self.url('/rules/' + rule['id'])
+        for value in ('invalid', [], True):
+            self.assertEqual(self.client.patch(route, json={'compaction': value}).status_code, 400)
+        edited = self.client.patch(route, json={'compaction': 'provider'}).json()
+        self.assertTrue(edited['applied'][0]['changed'])
+        self.assertTrue(next(b for b in edited['state']['bots'] if b['name'] == 'beta')['in_sync'])
+        self.assertEqual(self.raw('beta')['compression'], {'enabled': True, 'threshold': 0.64,
+            'codex_responses_native': True, 'codex_app_server_auto': 'native'})
+        backup = self.home / 'plugin-data' / 'agent-model' / 'backups' / 'beta.jsonl'
+        saved = json.loads(backup.read_text(encoding='utf-8').splitlines()[0])['compression']
+        self.assertEqual(saved, {'enabled': False, 'codex_responses_native': 'auto', 'codex_app_server_auto': None})
+        path.write_text(path.read_text(encoding='utf-8').replace('codex_app_server_auto: native', 'codex_app_server_auto: hermes'), encoding='utf-8')
+        bots = self.client.get(self.url('/state')).json()['bots']
+        self.assertFalse(next(b for b in bots if b['name'] == 'beta')['in_sync'])
+        before = path.read_bytes()
+        self.client.patch(route, json={'compaction': 'default'})
+        self.assertEqual(path.read_bytes(), before)
 
     def test_apply_writes_only_rule_keys_with_keyed_updates(self):
         from hermes_cli import config_backend

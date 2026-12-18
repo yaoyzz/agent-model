@@ -44,7 +44,7 @@ class ProjectionTests(unittest.TestCase):
 
     def test_authorization_urls_cannot_send_users_to_another_origin(self):
         self.assertIsNotNone(self.pool.authorization_url('openai-codex', 'https://auth.openai.com/oauth/authorize?state=abc'))
-        for url in ('javascript:alert(1)', 'https://auth.openai.com@bad.test/authorize',
+        for url in ('javascript:alert(1)', 'https://***@bad.test/authorize',
                     'https://auth.openai.com.bad.test/authorize', 'https://auth.openai.com/other'):
             self.assertIsNone(self.pool.authorization_url('openai-codex', url))
 
@@ -74,6 +74,137 @@ class PoolApiTests(unittest.TestCase):
         app.include_router(self.api.router)
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
+
+    def test_latest_chat_uses_recency_not_background_work(self):
+        with closing(sqlite3.connect(self.home / 'state.db')) as db:
+            db.execute('CREATE TABLE sessions(id, source, title, hidden, archived, message_count, started_at, last_activity_at)')
+            db.executemany('INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?)', [
+                ('old', 'gui', None, 0, 0, 3, 4, 5), ('latest', 'local', 'Bot Chat', 1, 0, 2, 1, 7),
+                ('cron', 'cron', None, 0, 0, 9, 8, 9), ('archived', 'gui', None, 0, 1, 2, 9, 10),
+                ('empty', 'gui', None, 0, 0, 0, 10, 11), ('internal', 'local', None, 1, 0, 5, 8, 11)])
+            db.execute('ALTER TABLE sessions ADD COLUMN parent_session_id')
+            db.execute('ALTER TABLE sessions ADD COLUMN end_reason')
+            db.commit()
+        self.assertEqual(self.client.get('/latest-chat?bot=default').json(), {'id': 'latest', 'bot_chat': True})
+        self.assertEqual(self.client.get('/latest-chat?bot=unknown').status_code, 404)
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_runtime_prefers_quota_per_hour_only_within_eligible_model_group(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import remember_account_usage, _identity_id_for
+        from agent.credential_pool import CredentialPool, PooledCredential
+
+        spec = importlib.util.spec_from_file_location('agent_model_runtime_test', PATH.parents[1] / '__init__.py')
+        assert spec is not None and spec.loader is not None
+        plugin = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = plugin
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(plugin)
+        hooks = {}
+        ctx = SimpleNamespace(register_hook=lambda name, fn: hooks.update({name: fn}))
+        original = CredentialPool._available_entries
+        plugin.register(ctx)
+        self.assertEqual(set(hooks), {'on_session_open', 'on_session_start', 'post_gateway_admission'})
+        self.assertIs(CredentialPool._available_entries, original)
+        self._install_companion()
+        self.home.joinpath('config.yaml').write_text(
+            'plugins:\n  enabled: [account-pool, agent-model]\nmodel:\n  provider: anthropic\n  default: claude-sonnet-5\n',
+            encoding='utf-8')
+        now = datetime.now(timezone.utc)
+        provider = 'anthropic'
+        def account(id_, priority, left, hours, session=80):
+            entry = PooledCredential(provider, id_, id_, 'oauth', priority, 'manual', 'fixture-' + id_)
+            windows = [AccountUsageWindow('Current week', 100 - left, now + timedelta(hours=hours)),
+                       AccountUsageWindow('Current session', 100 - session, now + timedelta(hours=2))]
+            if id_ == 'soon':
+                windows.append(AccountUsageWindow('Opus week', 100, now + timedelta(hours=1), scope='model'))
+                entry.model_cooldowns = {'blocked': time.time() + 1000}
+            remember_account_usage(provider, AccountUsageSnapshot(provider, 'test', now, windows=tuple(windows)),
+                                   identity_id=_identity_id_for(provider, entry))
+            return entry
+        entries = [account('large', 0, 90, 20), account('soon', 1, 30, 2), account('full', 2, 95, 1, 0)]
+        from agent.credential_pool import load_pool
+        auth.write_credential_pool(provider, [e.to_dict() for e in entries])
+        def picked(model):
+            choice = load_pool(provider).choose(model=model)
+            assert choice is not None
+            return choice.id
+
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            self.assertEqual(picked('claude-sonnet-5'), 'large')
+            hooks['on_session_open'](session_id='example')
+            self.assertEqual(picked('claude-sonnet-5'), 'soon')
+            self.assertEqual(picked('blocked'), 'large')
+            hooks['on_session_start'](model='claude-opus-5')
+            self.assertEqual(picked('claude-opus-5'), 'large')
+            with self.api.account_pool.home_scope(self.home / 'profiles' / 'unrelated'):
+                hooks['on_session_start'](model='claude-sonnet-5')
+            self.assertEqual(picked('claude-sonnet-5'), 'large')
+            hooks['post_gateway_admission']()
+            self.assertEqual(picked('claude-sonnet-5'), 'soon')
+            # A subsequent chat sees changed usage without parking the old login.
+            now = datetime.now(timezone.utc)
+            account('soon', 1, 30, 2, session=14)
+            hooks['on_session_open'](session_id='new-chat')
+            self.assertEqual(picked('claude-sonnet-5'), 'large')
+            self.assertEqual({e.id for e in load_pool(provider).entries()}, {'large', 'soon', 'full'})
+            now = datetime.now(timezone.utc)
+            account('soon', 1, 30, 2, session=15)
+            hooks['on_session_open'](session_id='later-chat')
+            self.assertEqual(picked('claude-sonnet-5'), 'soon')
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_shared_codex_priority_applies_to_other_agents_and_fallbacks(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import _identity_id_for, remember_account_usage
+        from agent.credential_pool import PooledCredential, load_pool
+        self._install_companion()
+        provider = 'openai-codex'
+        self.home.joinpath('config.yaml').write_text(
+            'plugins:\n  enabled: [account-pool, agent-model]\nmodel:\n  provider: anthropic\n  default: claude-opus-5\n',
+            encoding='utf-8')
+        now = datetime.now(timezone.utc)
+        entries = []
+        for i, hours in enumerate([40, 2, 6]):
+            entry = PooledCredential(provider, f'id{i}', f'fixture{i}', 'oauth', i, 'manual', f'fixture-{i}')
+            if i == 1:
+                entry.model_cooldowns = {'restricted': time.time() + 2000}
+                entry.model_cooldown_kinds = {'restricted': 'entitlement'}
+            entries.append(entry.to_dict())
+            snap = AccountUsageSnapshot(provider, 'test', now, windows=(
+                AccountUsageWindow('Weekly', 50, now + timedelta(hours=hours)),))
+            remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, entry))
+        auth.write_credential_pool(provider, entries)
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            self.api.account_pool.prioritize_shared()
+        pool = load_pool(provider)
+        unrestricted = pool.choose(model='unrestricted')
+        restricted = pool.choose(model='restricted')
+        assert unrestricted and restricted
+        self.assertEqual(unrestricted.id, 'id1')
+        self.assertEqual(restricted.id, 'id2')
+
+    def test_new_conversation_session_reserve(self):
+        from types import SimpleNamespace
+        pool = self.api.account_pool
+        def choose(left, other, exhausted=False):
+            entries = [SimpleNamespace(id=id_, provider='anthropic') for id_ in ('fast', 'slow')]
+            def snapshot(entry, *args, **kwargs):
+                fast = entry.id == 'fast'
+                remaining = left if fast else other
+                session = None if remaining is None else {'remaining': remaining, 'reset_at': None}
+                return {'remaining': 90 if fast else 30, 'reset_at': None}, session, 1, exhausted and not fast
+            with patch.object(pool, '_quota_for_entry', side_effect=snapshot):
+                return [e.id for e in pool.rank_available(entries, 'claude-sonnet-5')]
+        self.assertEqual(choose(14.99, 60), ['slow', 'fast'])
+        self.assertEqual(choose(4, 9), ['slow', 'fast'])
+        self.assertEqual(choose(15, 70), ['fast', 'slow'])
+        self.assertEqual(choose(9, 9), ['fast', 'slow'])
+        self.assertEqual(choose(8, None), ['fast', 'slow'])
+        self.assertEqual(choose(3, 60, exhausted=True), ['fast', 'slow'])
 
     def test_running_turn_is_joined_by_exact_pool_entry_id_and_model(self):
         import json
@@ -193,6 +324,55 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(row.get('model_cooldown_kinds'), {'benched-model': 'entitlement'})
         self.assertEqual(self.client.get('/account-pool').json()['accounts'][0]['status'], 'Rate-Limited')
         self.assertEqual(load_pool('openrouter').select(model='working-model').id, 'a2')
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_delete_refuses_empty_alternative(self):
+        self._install_companion()
+        auth.write_credential_pool('openrouter', [
+            {'id': 'ready', 'source': 'manual', 'auth_type': 'api_key', 'access_token': 'fixture-key'},
+            {'id': 'missing', 'source': 'env:AGENT_MODEL_UNUSED_FIXTURE', 'auth_type': 'api_key', 'access_token': ''}])
+        result = self.client.post('/account-pool/delete', json={'provider': 'openrouter', 'id': 'ready', 'confirm': True})
+        self.assertEqual(result.status_code, 409, result.text)
+        self.assertIn('ready', [row['id'] for row in auth.read_credential_pool('openrouter')])
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_delete_codex_singleton_alias_cannot_reseed(self):
+        from agent.credential_pool import load_pool
+        self._install_companion()
+        provider = 'openai-codex'
+        tokens = {'access_token': 'fixture-owner', 'refresh_token': 'fixture-refresh'}
+        auth._save_active_provider_state(provider, {'tokens': tokens})
+        auth.write_credential_pool(provider, [
+            {'id': 'alias', 'source': 'manual:device_code', 'auth_type': 'oauth', **tokens},
+            {'id': 'other', 'source': 'manual:device_code', 'auth_type': 'oauth', 'access_token': 'fixture-other'},
+            {'id': 'backup', 'source': 'manual', 'auth_type': 'oauth', 'access_token': 'fixture-backup'}])
+        def remove(id_):
+            result = self.client.post('/account-pool/delete', json={'provider': provider, 'id': id_, 'confirm': True})
+            self.assertEqual(result.status_code, 200, result.text)
+        remove('other')
+        self.assertFalse(auth.is_source_suppressed(provider, 'device_code'))
+        self.assertIn('alias', [e.id for e in load_pool(provider).entries()])
+        remove('alias')
+        self.assertTrue(auth.is_source_suppressed(provider, 'device_code'))
+        self.assertEqual([e.id for e in load_pool(provider).entries()], ['backup'])
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_delete_by_exact_id_preserves_last_usable_and_cleans_parking(self):
+        self._install_companion()
+        auth.write_credential_pool('openrouter', [
+            {'id': id_, 'label': 'same', 'source': 'manual', 'auth_type': 'api_key', 'access_token': 'fixture-' + id_}
+            for id_ in ('a1', 'a2')])
+        url = '/account-pool/delete'
+        row = {'provider': 'openrouter', 'id': 'a2'}
+        self.assertEqual(self.client.post(url, json=row).status_code, 400)
+        self.assertEqual(self.client.post(url, json={**row, 'confirm': True, 'id': '1'}).status_code, 404)
+        self.assertEqual(self.client.post('/account-pool/park', json={**row, 'parked': True}).status_code, 200)
+        self.assertEqual(self.client.post(url, json={**row, 'confirm': True, 'id': 'a1'}).status_code, 409)
+        result = self.client.post(url, json={**row, 'confirm': True})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual([e['id'] for e in auth.read_credential_pool('openrouter')], ['a1'])
+        self.assertFalse(self.api._pool_backend().core._read_parked())
+        self.assertEqual(self.client.post(url, json={**row, 'confirm': True}).status_code, 404)
 
     @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
     def test_native_rotation_skips_parked_and_model_limited_entries(self):

@@ -4,6 +4,8 @@
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
+> **Model Configuration:** Double-click an agent card (or focus it and press Enter) to open its latest chat. Unassigned starts as a thin vertical rail. Use the chevron on any column to minimize or restore it. A minimized column still accepts drops. Each host remembers the layout locally.
+>
 > **New in 0.9.0:**
 > - Running agents are listed first, then the busiest agents over the last seven days.
 > - Click the chart icon next to **Filter bots** to show token counts on every agent card (7 days above total). Hover over a card for the labelled, exact counts.
@@ -43,11 +45,15 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 ## Account Pool
 
-The bottom of the Agent Model page lists the **shared Hermes credential pool** on Desktop and the web dashboard. The list refreshes while visible. Weekly quota is ranked by percentage points remaining per hour until reset; accounts without a weekly reading are ranked separately by session quota. Missing, stale, or already-reset windows show `—` rather than an estimated balance. Live quota windows are currently read for Anthropic and Codex OAuth accounts. An active bot appears with its actual model when the Account Pool tracker can match its account ID to a running Hermes turn.
+The bottom of the Agent Model page lists the **shared Hermes credential pool** on Desktop and the web dashboard. The list refreshes while visible. **Session left** appears before **Weekly left**. Each bar measures remaining quota, not spent quota. The provider marks and meter styling are adapted from [Token Monitor](https://github.com/Javis603/token-monitor) (see [license](THIRD_PARTY_NOTICES.txt)); unknown providers use initials. Weekly quota is ranked by percentage points remaining per hour until reset; accounts without a weekly reading are ranked separately by session quota. Missing, stale, or already-reset windows show `—` rather than an estimated balance. Live quota windows are currently read for Anthropic and Codex OAuth accounts. An active bot appears with its actual model when the Account Pool tracker can match its account ID to a running Hermes turn.
 
 For management, install and enable [hermes-account-pool](https://github.com/roqianjas/hermes-account-pool) 4.x. **Add Account** uses its existing Hermes OAuth flow for Anthropic and Codex. For other providers, add credentials in the terminal with `hermes auth add <provider>`; the dashboard never asks for a provider password or API key. **Park** keeps the login in Hermes and takes it out of future rotation. Unpark restores eligibility without clearing known model cooldowns, and an account-wide cooldown that is still running comes back. The only currently usable account for a provider cannot be parked. Adding, parking and unparking are available only when the dashboard runs as the default profile (the shared pool's owner), and only one Add Account sign-in runs at a time. If a sign-in is cancelled or fails, credential sources you removed earlier stay removed.
 
-For quota-based rotation when the dashboard is closed, use the companion's opt-in `hermes account <provider> setup --timer` and `fill_first` strategy (see its setup guide). The timer owns credential ordering; Hermes selects credentials per provider and model and skips ineligible entries. Agent Model only reads the pool during refreshes: it does not start another timer, change a bot's model, or restart a bot to switch its account. A profile with its own private pool is outside this shared pool's management scope.
+The eye hides a row on this device; **Show hidden** brings it back. Hiding does not park an account. The trash button asks for confirmation before removing the exact login from the shared pool, not the provider's account. Deleting a seeded login suppresses its source in Hermes without deleting external credentials. Removing the last usable login is refused.
+
+**Selection.** With account-pool 4.x and `fill_first`, Agent Model prepares shared priorities on root session open, session start and gateway admission. It ranks usable OAuth logins separately for each provider by weekly quota remaining per hour until reset, falling back to session limits. A relevant Anthropic family limit can further constrain the ranking. For new selections, a login with **under 15% session quota left** yields to an eligible login with more measured session quota. If all are below 15%, the highest remaining session percentage wins, with the normal ranking breaking ties. At 15% and above, normal ranking applies. This changes priority, not availability: it does not park accounts or switch active conversations. Hermes filters by the requested model, cooldown and endpoint at selection. Missing readings are not treated as full; when no readings are available the existing order stands. Other strategies and private profiles are left alone.
+
+This is a preference, not a per-request pin: Hermes does not expose a plugin callback at the exact credential pick. Existing sessions keep their selected login, and a later companion balance run can change the order. The plugin does not start another timer or rotate credentials from dashboard polling.
 
 ## Features
 
@@ -131,6 +137,16 @@ One-click link for a README or website (it opens a confirmation dialog in Hermes
 Update with `hermes plugins update agent-model`, remove with `hermes plugins remove agent-model`.
 Removing the plugin leaves `plugin-data/agent-model/` (your rules and backups) in place.
 
+## Context compaction
+
+In **New rule** or **Edit rule**, choose **Context compaction** for the whole rule:
+
+- **Keep agent setting** (default): leave each profile's compression keys as they are. This does not undo a previous selection.
+- **Hermes**: enable compaction with Hermes managing when it runs. For Codex app-server threads Hermes triggers the server's compact operation.
+- **Provider**: enable native compaction on supported routes. Hermes remains the fallback when a provider does not support it.
+
+The two explicit modes set `compression.enabled`, `compression.codex_responses_native` and `compression.codex_app_server_auto`. They preserve thresholds and other compression settings. The API accepts `compaction` values `default`, `hermes` and `provider` on rule creation and edits.
+
 ## How a rule is applied
 
 For each bot on the rule, the plugin rewrites that bot's `config.yaml` like this:
@@ -185,7 +201,7 @@ of whichever profile started it, but it manages **every** profile under the Herm
 Writes to another profile happen only when you assign it to a rule, edit or apply a rule it
 follows, or create a rule from it. The only keys written are `model.<key>` (`default`,
 `provider`, and endpoint keys removed on a provider change), `fallback_model`,
-`agent.reasoning_overrides`, and the removal of a leftover `fallback_providers` chain. They go through `hermes_cli.config_backend.write_config_keys` as
+`agent.reasoning_overrides`, the three optional compaction keys above, and the removal of a leftover `fallback_providers` chain. They go through `hermes_cli.config_backend.write_config_keys` as
 one grouped update. On the file backend, every other key and comment stays byte-for-byte the
 same. On a remote config backend, the update is one compare-and-swap patch. The plugin never
 writes a whole `config.yaml`, and it refuses to write on a Hermes without the keyed writer.
@@ -194,7 +210,7 @@ writes a whole `config.yaml`, and it refuses to write on a Hermes without the ke
 of the default model and of every fallback entry. It keeps only `provider`, `default`/`model`,
 `base_url` (with user info, query string and fragment removed), `api_mode` and
 `context_length`, plus the previous `reasoning_overrides` of the models the change touches and
-any `fallback_providers` chain the change removes.
+any `fallback_providers` chain the change removes. Explicit compaction choices also back up the three previous compression settings.
 `api_key`, `api`, `key_env`, headers and any other key are not recorded. Backups are for undoing
 a change by hand, so re-enter credentials from your own store if you restore one.
 
@@ -205,6 +221,9 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
+| GET | `/latest-chat?bot=<profile-id>` | most recently active nonempty local chat, including Bot Chat; returns only `id` and `bot_chat` |
+| GET | `/account-pool` | shared quota, status and active agent assignments |
+| POST | `/account-pool/delete` | confirmed removal `{provider, id, confirm: true}` as the shared pool owner |
 | GET | `/activity` | `running`: profile IDs with an unexpired turn lease; `current`: `{profile: {provider, model}}` each running profile is on now (when recorded) |
 | GET | `/usage/all` | Seven-day and total counts for every live profile, keyed by profile ID under `usage` |
 | GET | `/usage?bot=<profile-id>` | `last_7_days` and `total` token counts; `null` when unavailable |
@@ -222,13 +241,14 @@ The backend is mounted at `/api/plugins/agent-model/`:
 
 ```
 agent-model/
-  plugin.yaml, __init__.py      agent manifest (no tools, hooks or skills)
+  plugin.yaml, __init__.py      agent manifest and account-priority hooks
   dashboard/manifest.json       dashboard tab + backend declaration
   dashboard/plugin_api.py       FastAPI routes; the Hermes adapters live here
   dashboard/agent_model_core.py   pure logic (rules, config rewrite, health); stdlib only
   dashboard/dist/index.js       GENERATED web-dashboard bundle
   desktop/plugin.js             GENERATED Hermes Desktop bundle
-  src/ui.js                     the ONE UI source both bundles are built from
+  src/ui.js                     the shared UI source both bundles are built from
+  src/provider-paths.json       bundled provider mark paths; see THIRD_PARTY_NOTICES.txt
   tools/build.mjs               wraps src/ui.js for each host (no dependencies)
   tools/preview.html            open in a browser to preview the page with mock data
   tools/real-drag.mjs           native Chrome drag-and-drop check against the preview

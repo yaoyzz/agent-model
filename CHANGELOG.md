@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Prefer higher session headroom for new picks below 15% remaining. Existing conversations are not moved.
+- Rules can leave compaction unchanged or choose Hermes or provider-managed compaction.
+- Account Pool shows provider marks, session first and weekly second, with remaining-quota bars styled after Token Monitor.
+
+- Model Configuration opens recent chats from agent cards. Unassigned starts minimized; all columns support persistent vertical rails and drop targets.
+- Compact Account Pool rows support local hide/show and confirmed shared-pool removal with last-usable-account protection.
+- Session and gateway hooks prepare shared `fill_first` priorities by remaining quota per hour before reset. The native picker remains responsible for model and endpoint eligibility.
+
 - **Fix: the OpenAI Codex model list was incomplete (no `gpt-6.3-astra`).** Hermes fetches the Codex catalog with the one credential it currently selects, and the catalog depends on the account's plan. When that was a Free seat, the editor listed only the luna models and marked the Plus models (Astra, sol, terra) as not offered. The plugin now reads every signed-in Codex account in the credential pool and merges their live catalogs. It only reads the pool: nothing is refreshed or saved, and expired or dead credentials are skipped. Hermes' offline fallback list is never merged into a live answer. With no pool, Hermes' own list is used as before.
 
 - **Fix: a bot could fall back to models the rule does not list.** Hermes tries `fallback_providers` (written by `hermes fallback add`) before the `fallback_model` chain the rule writes, and the plugin ignored that key. A bot with a leftover `fallback_providers` chain showed as in sync while it used other fallbacks. Applying a rule now removes a non-empty `fallback_providers`, a leftover chain shows ↻ (drift), bot cards and *create rule from bot* show the chain Hermes really uses, and backups record the removed chain.

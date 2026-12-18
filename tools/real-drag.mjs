@@ -93,7 +93,45 @@ try {
   for (let i = 0; i < 160 && !ready; i++) { await sleep(250); ready = await evaluate("!!document.querySelector('section[aria-label=\"Unassigned bots\"] .bm-chip')") }
   if (!ready) throw new Error('page did not render (preview loads React from esm.sh; check the network)')
 
+  // Real browser layout: the two quota bars share a row, even in a narrow pane.
+  for (const width of [390, 1400]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+    await sleep(160)
+    const metrics = await evaluate(`Array.from(document.querySelectorAll('.bm-pool-row'), row => {
+      const mark = row.querySelector('.bm-provider-mark svg')
+      const bars = Array.from(row.querySelectorAll('.bm-meter'), m => {
+        const rect = m.getBoundingClientRect(), fill = m.firstElementChild
+        return { x: rect.x, y: rect.y, h: rect.height, w: rect.width, name: m.getAttribute('aria-label'),
+          error: Math.abs(fill.getBoundingClientRect().width - rect.width * Number(m.getAttribute('aria-valuenow')) / 100),
+          painted: getComputedStyle(fill).backgroundImage.includes('linear-gradient') }
+      })
+      return { logo: mark?.getBBox().width, bars, overflow: row.scrollWidth - row.clientWidth }
+    })`)
+    if (metrics.length !== 2 || metrics.some(({ logo, bars, overflow }) =>
+      !logo || overflow > 1 || bars.length !== 2 || bars[0].name !== 'Session left' || bars[1].name !== 'Weekly left' ||
+      bars[0].x >= bars[1].x || Math.abs(bars[0].y - bars[1].y) > 1 ||
+      bars.some(b => b.h !== 4 || b.w < 60 || b.error > 1 || !b.painted))) {
+      throw new Error('Quota layout at ' + width + ': ' + JSON.stringify(metrics))
+    }
+    console.log('PASS provider logos and quota bars at ' + width + 'px')
+  }
+  await send('Emulation.clearDeviceMetricsOverride')
+  await sleep(100)
+
   const unassigned = "document.querySelector('section[aria-label=\"Unassigned bots\"]')"
+  const railWidth = await evaluate(`${unassigned}.getBoundingClientRect().width`)
+  if (railWidth > 46) throw new Error('Unassigned should start minimized')
+  await evaluate("document.querySelector('.bm-rules .bm-fold').click()")
+  await sleep(100)
+  const ruleRail = await evaluate("document.querySelector('.bm-rules .bm-card').getBoundingClientRect().width")
+  if (ruleRail > 46) throw new Error('Rule should shrink into a rail')
+  await evaluate("document.querySelector('.bm-rules .bm-fold').click()")
+  await sleep(350)
+  const height = await evaluate("document.querySelector('.bm-pool-row')?.getBoundingClientRect().height")
+  if (!height || height > 64) throw new Error('Account rows missing or too tall: ' + height)
+  console.log(`PASS Unassigned and rule rails: ${railWidth}px and ${ruleRail}px; account row: ${height}px`)
+  await evaluate(`${unassigned}.querySelector('.bm-fold').click()`)
+  await sleep(100)
   const rulesBefore = await evaluate("document.querySelectorAll('.bm-rules section.bm-card').length")
   // 1) unassigned bot -> empty space below the rule grid's header (the page header text area)
   const botA = await evaluate(`${unassigned}.querySelector('.bm-chip .bm-chip-name span').textContent`)

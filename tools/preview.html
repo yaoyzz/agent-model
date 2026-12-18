@@ -69,10 +69,22 @@
       }),
       health, catalog_pending: false, backend_version: (Page && Page.version) || ''
     })
+    // Preview fixtures only. Actions below never access the user's Hermes pool.
+    let accounts = ['Personal', 'Work'].map((label, i) => ({
+      id: 'preview' + i, label, provider: i ? 'anthropic' : SOL.provider, status: i ? 'Available' : 'Active',
+      weekly: { remaining: i ? 64 : 42, reset_at: Date.now() / 1000 + (i ? 86000 : 24000) },
+      session: { remaining: i ? 12 : 50, reset_at: Date.now() / 1000 + 8300 },
+      bots: i ? [] : [{ name: 'planner', model: SOL.model }]
+    }))
     const api = async (path, opts = {}) => {
       await new Promise(r => setTimeout(r, 120))
       const body = opts.body ? JSON.parse(opts.body) : undefined
       if (path.startsWith('/state')) return state()
+      if (path.startsWith('/latest-chat')) throw new Error('Open chats in Hermes, not the preview.')
+      if (path === '/account-pool') return { accounts, management: true, signin: [] }
+      if (path === '/account-pool/delete') accounts = accounts.filter(a => a.id !== body.id)
+      if (path === '/account-pool/park') accounts = accounts.map(a => a.id === body.id
+        ? { ...a, status: body.parked ? 'Parked' : 'Available' } : a)
       if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL } }
       if (path === '/reorder') {
         rules = body.order.map(id => rules.find(r => r.id === id)).filter(Boolean)
@@ -105,6 +117,10 @@
         while (taken.has('new rule ' + n)) n++
         rules = rules.map(r => ({ ...r, bots: r.bots.filter(x => x !== b.name) })).concat([{ id: 'r' + Date.now(), name: 'New rule ' + n, primary: b.primary, fallbacks: b.fallbacks, bots: [b.name] }])
         return { state: state(), applied: [], rule_name: 'New rule ' + n }
+      }
+      if (path.startsWith('/rules/') && opts.method === 'PATCH') {
+        rules = rules.map(r => path === '/rules/' + r.id ? { ...r, ...body } : r)
+        return { state: state(), applied: [] }
       }
       if (path === '/rules' && opts.method === 'POST') { rules.push({ id: 'r' + Date.now(), ...body, bots: [] }); return { state: state(), applied: [] } }
       if (path.startsWith('/catalog')) {

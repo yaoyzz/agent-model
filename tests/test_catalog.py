@@ -61,7 +61,7 @@ class CatalogEntryTests(unittest.TestCase):
         self.assertEqual(self.raw["name"], manifest["name"])
         self.assertEqual(self.raw["requires_hermes"], manifest["requires_hermes"])
         caps = self.raw["capabilities"]
-        # plugin.yaml declares no tools / hooks / env, and __init__.register adds nothing.
+        # These capabilities describe the pinned release, not the unreleased working tree.
         self.assertEqual(caps, {"provides_tools": [], "provides_hooks": [], "provides_middleware": [], "requires_env": []})
         self.assertLessEqual(len(self.raw["screenshots"]), 6)
 

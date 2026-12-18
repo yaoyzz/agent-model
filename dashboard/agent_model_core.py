@@ -10,7 +10,7 @@ route   ``{"provider": str, "model": str, "base_url"?: str, "reasoning_effort"?:
 rule    a named ``primary`` route + an ordered ``fallbacks`` chain (any length, may be empty) plus
         the bots that follow it. Hermes walks the chain in order at run time.
 bot     a Hermes profile; its ``config.yaml`` carries ``model:``, ``fallback_model:`` and
-        ``agent.reasoning_overrides``.
+        ``agent.reasoning_overrides``, and optionally rule-managed compression settings.
 """
 
 from __future__ import annotations
@@ -330,6 +330,29 @@ def fallback_block(routes: Any) -> Any:
     return chain[0] if len(chain) == 1 else chain
 
 
+COMPACTION_KEYS = ("enabled", "codex_responses_native", "codex_app_server_auto")
+
+
+def clean_compaction(mode: Any) -> str:
+    if mode not in ("default", "hermes", "provider"):
+        raise ValueError("compaction must be default, hermes or provider")
+    return mode
+
+
+def compression_settings(rule: dict) -> dict:
+    mode = clean_compaction(rule.get("compaction", "default"))
+    if mode == "default":
+        return {}  # Existing rules do not own compression settings.
+    native = mode == "provider"
+    return {"enabled": True, "codex_responses_native": native,
+            "codex_app_server_auto": "native" if native else "hermes"}
+
+
+def _compression(cfg: dict) -> dict:
+    section = cfg.get("compression")
+    return section if isinstance(section, dict) else {}
+
+
 def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
     """Return a copy of a bot's raw config with the rule's routes applied.
 
@@ -353,6 +376,9 @@ def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
         agent = dict(agent) if isinstance(agent, dict) else {}
         agent["reasoning_overrides"] = {**reasoning_overrides(cfg), **want}
         cfg["agent"] = agent
+    settings = compression_settings(rule)
+    if settings:
+        cfg["compression"] = {**_compression(cfg), **settings}
     return cfg
 
 
@@ -365,11 +391,12 @@ def config_matches_rule(raw_cfg: Any, rule: dict) -> bool:
              and not routes_from_fallback(cfg.get("fallback_providers")))
     try:
         efforts = rule_efforts(rule.get("primary"), want)
+        settings = compression_settings(rule)
     except ValueError:
         return False
     overrides = reasoning_overrides(cfg)
     effort_ok = all(overrides.get(m) == e for m, e in efforts.items())
-    return primary_ok and fb_ok and effort_ok
+    return primary_ok and fb_ok and effort_ok and all(_compression(cfg).get(k) == v for k, v in settings.items())
 
 
 # --------------------------------------------------------------------------------------------
@@ -460,7 +487,7 @@ class RuleStore:
             raise ValueError(f"name must be 1-{MAX_NAME} printable characters")
         return name
 
-    def create(self, data: dict, name: Any, primary: Any, fallbacks: Any) -> dict:
+    def create(self, data: dict, name: Any, primary: Any, fallbacks: Any, compaction: Any = "default") -> dict:
         name = self.clean_name(name)
         if any(r["name"].lower() == name.lower() for r in data["rules"]):
             raise ValueError(f"a rule named '{name}' already exists")
@@ -469,6 +496,7 @@ class RuleStore:
             "name": name,
             "primary": clean_route(primary, "default", required=True),
             "fallbacks": clean_routes(fallbacks),
+            "compaction": clean_compaction(compaction),
             "bots": [],
             "created_at": _now(),
             "updated_at": _now(),
@@ -487,6 +515,8 @@ class RuleStore:
         primary = clean_route(patch["primary"], "default", required=True) if "primary" in patch else rule["primary"]
         chain = clean_routes(patch["fallbacks"]) if "fallbacks" in patch else rule_fallbacks(rule)
         rule_efforts(primary, chain)  # validate before touching the stored rule
+        if "compaction" in patch:
+            rule["compaction"] = clean_compaction(patch["compaction"])
         rule["name"], rule["primary"] = name, primary
         if "fallbacks" in patch:
             rule["fallbacks"] = chain
@@ -566,7 +596,8 @@ def backup_fallbacks(fb: Any) -> Any:
     return backup_route(fb) if isinstance(fb, dict) else None
 
 
-def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()) -> dict:
+def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = (),
+                 compaction: str = "default") -> dict:
     """One backup line: the routing a bot had before a rewrite, minus anything secret.
 
     ``models`` are the models whose ``agent.reasoning_overrides`` the rewrite may touch; their
@@ -581,12 +612,19 @@ def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()
     levels = {m: (overrides.get(m) if isinstance(overrides.get(m), str) else None) for m in models}
     if levels:
         entry["reasoning_overrides"] = levels
+    if compaction != "default":
+        entry["compression"] = {}
+        for key in COMPACTION_KEYS:
+            value = _compression(cfg).get(key)
+            safe = isinstance(value, bool) or value in ("auto", "hermes", "native", "off")
+            entry["compression"][key] = value if safe else None
     return entry
 
 
-def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()) -> None:
+def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = (),
+                  compaction: str = "default") -> None:
     """Record a bot's previous routing before rewriting it (one JSON line per change)."""
-    entry = backup_entry(bot, raw_cfg, reason, models)
+    entry = backup_entry(bot, raw_cfg, reason, models, compaction)
     path = Path(data_dir) / "backups" / f"{re.sub(r'[^A-Za-z0-9._-]', '_', bot)}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
@@ -596,7 +634,7 @@ def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: I
 def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
     """Dotted-key updates (``None`` = remove) that turn *old_cfg* into *new_cfg*, limited to what
     a rule owns: ``model.*``, ``fallback_model``, ``fallback_providers`` (only ever removed) and
-    ``agent.reasoning_overrides``.
+    ``agent.reasoning_overrides``, plus the three opt-in compaction keys.
 
     ``model`` keys are set one by one so unrelated keys in the block stay as they are; a block
     that is not a mapping on either side (or has a dotted key) is replaced as a whole. The
@@ -619,6 +657,10 @@ def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
             updates[key] = copy.deepcopy(new.get(key))
     if reasoning_overrides(old) != reasoning_overrides(new):
         updates["agent.reasoning_overrides"] = copy.deepcopy(reasoning_overrides(new)) or None
+    for key in COMPACTION_KEYS:
+        value = _compression(new).get(key)
+        if _compression(old).get(key) != value:
+            updates[f"compression.{key}"] = value
     return updates
 
 
@@ -752,7 +794,7 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         chain = rule_fallbacks(rule)
         rules_out.append({
             "id": rule["id"], "name": rule["name"], "primary": rule["primary"],
-            "fallbacks": chain, "bots": members,
+            "fallbacks": chain, "bots": members, "compaction": rule.get("compaction", "default"),
             "primary_key": assess(rule["primary"]), "fallback_keys": [assess(r) for r in chain],
             "updated_at": rule.get("updated_at"),
         })

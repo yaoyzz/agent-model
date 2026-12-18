@@ -66,9 +66,11 @@ function makeBackend() {
     const body = opts.body
     calls.push({ path, method, body })
     if (path.startsWith('/state')) return backend.slowState ? new Promise(r => setTimeout(() => r(state()), 150)) : state()
+    if (path === '/latest-chat?bot=alpha') return { id: 'chat-1', bot_chat: true }
     if (path === '/activity') return backend.activity()
     if (path === '/usage/all') return backend.usage()
     if (path === '/account-pool') return backend.accounts()
+    if (path === '/account-pool/delete') return backend.remove(body)
     if (path === '/account-pool/park') return backend.park(body)
     if (path.startsWith('/account-pool/signin/')) return backend.signin(path, body)
     if (path === '/assign') {
@@ -87,7 +89,11 @@ function makeBackend() {
       return { state: state(), applied: [], rule_id: rule.id, rule_name: rule.name }
     }
     if (path === '/rules' && method === 'POST') {
-      rules.push({ id: 'r' + (rules.length + 1), name: body.name, primary: body.primary, fallbacks: body.fallbacks, bots: [] })
+      rules.push({ id: 'r' + (rules.length + 1), ...body, bots: [] })
+      return { state: state(), applied: [] }
+    }
+    if (path.startsWith('/rules/') && method === 'PATCH') {
+      rules = rules.map(r => path === '/rules/' + r.id ? { ...r, ...body } : r)
       return { state: state(), applied: [] }
     }
     if (path.startsWith('/catalog')) {
@@ -196,6 +202,12 @@ async function exercise(Page, backend) {
 
   // Warning sign on the rule's retired fallback model, none on the healthy default.
   const smart = card(container, 'Smart')
+  const alpha = chip(smart, 'Alpha Bot')
+  await act(async () => fire(alpha.querySelector('.bm-move'), 'dblclick'))
+  assert.equal(backend.calls.some(c => c.path.startsWith('/latest-chat')), false)
+  await act(async () => fire(alpha.querySelector('.bm-chip-name'), 'dblclick'))
+  assert.ok(backend.calls.some(c => c.path === '/latest-chat?bot=alpha'))
+  if (!backend.opened) assert.equal(window.location.search, '?profile=alpha&resume=chat-1')
   const lines = smart.querySelectorAll('.bm-model')
   assert.equal(lines[0].querySelector('.bm-warn'), null, 'healthy default has no warning')
   const warn = lines[1].querySelector('.bm-warn--error')
@@ -203,7 +215,8 @@ async function exercise(Page, backend) {
   assert.match(warn.textContent, /Retired/)
   assert.match(warn.getAttribute('title'), /Retired by openai-codex/)
   assert.ok(container.textContent.includes('1 rule needs attention'))
-  assert.equal(container.querySelector('h1').textContent, 'Configure your agent teams')
+  assert.equal(container.querySelector('h1').textContent, 'Model Configuration')
+  assert.equal(container.querySelector('.bm-desc, .bm-tip'), null)
   assert.equal(container.querySelector('.bm-banner--warn'), null, 'no restart banner when versions match')
   assert.ok(!document.getElementById('agent-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
 
@@ -331,6 +344,10 @@ async function exercise(Page, backend) {
   await act(async () => { newBtn.click() })
   const modal = document.querySelector('.bm-modal')
   assert.ok(modal, 'editor open')
+  const mode = modal.querySelector('[aria-label="Context compaction"]')
+  assert.ok(mode)
+  assert.equal(await menuValue(mode), 'default')
+  await choose(mode, 'provider')
   const inputs = modal.querySelectorAll('input.bm-input')
 
   // Provider defaults to the signed-in default provider.
@@ -454,20 +471,20 @@ async function exercise(Page, backend) {
   await act(async () => { create.click() })
   await waitFor(() => card(container, 'Legacy'), 'new rule card')
   const post = backend.calls.find(c => c.path === '/rules' && c.method === 'POST')
-  assert.deepEqual(post.body, { name: 'Legacy', primary: OLD, fallbacks: [{ ...OPUS, reasoning_effort: 'high' }, SOL] })
+  assert.deepEqual(post.body, { name: 'Legacy', compaction: 'provider', primary: OLD, fallbacks: [{ ...OPUS, reasoning_effort: 'high' }, SOL] })
   assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-model-label')].map(l => l.textContent), ['Default', 'Fallback 1', 'Fallback 2'])
   assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-effort')].map(l => l.textContent), ['High'])
   assert.ok(card(container, 'Legacy').querySelector('.bm-model .bm-warn--error'), 'new rule flagged')
   assert.equal(document.querySelector('.bm-modal'), null, 'editor closed')
+  await act(async () => card(container, 'Legacy').querySelector('[title="Edit rule"]').click())
+  const editMode = document.querySelector('.bm-modal [aria-label="Context compaction"]')
+  assert.equal(await menuValue(editMode), 'provider')
+  await choose(editMode, 'hermes')
+  await act(async () => [...document.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Save rule').click())
+  await waitFor(() => !document.querySelector('.bm-modal'), 'saved compaction')
+  assert.equal(backend.calls.find(c => c.method === 'PATCH').body.compaction, 'hermes')
 
-  // The header describes drag-to-create.
-  const desc = container.querySelectorAll('.bm-head p')
-  assert.equal(desc.length, 1, 'description is one paragraph (no extra line)')
-  assert.match(desc[0].textContent, /drag a bot onto empty space/i)
-  assert.match(desc[0].textContent, /running/i)
-  assert.match(desc[0].textContent, /Toggle the Token usage chart to show counts on each card; hover a card for details/)
-  assert.match(desc[0].textContent, /Drag a rule card by its blank space to reorder rules/)
-  assert.doesNotMatch(desc[0].textContent, /New rule 0/)
+  assert.equal(container.querySelector('.bm-head p'), null)
 
   // Hovering a rule card or Unassigned is NOT "empty space".
   const un = () => container.querySelector('section[aria-label="Unassigned bots"]')
@@ -549,6 +566,25 @@ async function mount(t, backend, { usage = false } = {}) {
   return container
 }
 
+test('Model Configuration starts with a thin Unassigned rail and independently collapsible rules', async t => {
+  const page = await mount(t, makeBackend())
+  assert.equal(page.querySelector('h1').textContent, 'Model Configuration')
+  const un = page.querySelector('.bm-unassigned')
+  const rule = card(page, 'Smart')
+  for (const [column, name, start] of [[un, 'Unassigned', false], [rule, 'Smart', true]]) {
+    const toggle = () => column.querySelector('button[aria-expanded]')
+    assert.equal(toggle().getAttribute('aria-expanded'), String(start))
+    await act(async () => toggle().click())
+    assert.equal(toggle().getAttribute('aria-expanded'), String(!start))
+    assert.ok(toggle().getAttribute('aria-label').includes(name))
+  }
+  assert.ok(!un.classList.contains('bm-folded'))
+  assert.ok(rule.classList.contains('bm-folded'))
+  await act(async () => { fire(chip(un, 'beta'), 'dragstart'); fire(rule, 'drop') })
+  await waitFor(() => chip(rule, 'beta'), 'drop onto minimized rule')
+  assert.ok(rule.classList.contains('bm-folded'))
+})
+
 test('account pool is below the board and park/unpark updates without changing rules', async t => {
   const backend = makeBackend()
   let parked = false
@@ -567,7 +603,17 @@ test('account pool is below the board and park/unpark updates without changing r
   const pool = page.querySelector('section[aria-label="Account Pool"]')
   assert.ok(pool && page.querySelector('.bm-body').nextElementSibling === pool)
   await waitFor(() => pool.textContent.includes('72%'), 'weekly remaining')
-  assert.match(pool.textContent, /Personal.*openai-codex.*oauth.*Active.*72%.*40%.*Alpha Bot.*gpt-6\.2-sol/s)
+  assert.match(pool.textContent, /Personal.*Active.*40%.*72%.*Alpha Bot.*gpt-6\.2-sol/s)
+  assert.ok(pool.querySelector('[role="img"][aria-label="OpenAI Codex"] svg path'))
+  assert.deepEqual([...pool.querySelectorAll('[role="progressbar"]')].map(el =>
+    [el.getAttribute('aria-label'), el.getAttribute('aria-valuenow'), el.firstElementChild.style.width]),
+  [['Session left', '40', '40%'], ['Weekly left', '72', '72%']])
+  assert.doesNotMatch(pool.textContent, /openai-codex|oauth|123abc|Shared Hermes|Scheduled account|Bots using this/)
+  await act(async () => pool.querySelector('[aria-label="Hide Personal"]').click())
+  assert.equal(pool.querySelector('.bm-pool-row'), null)
+  await act(async () => pool.querySelector('[aria-label="Show hidden accounts"]').click())
+  await act(async () => pool.querySelector('[aria-label="Show Personal"]').click())
+  assert.equal(parked, false)
   const button = name => [...pool.querySelectorAll('button')].find(b => b.textContent === name)
   await act(async () => button('Park').click())
   await waitFor(() => button('Unpark'), 'unpark button')
@@ -575,6 +621,41 @@ test('account pool is below the board and park/unpark updates without changing r
   await act(async () => button('Unpark').click())
   await waitFor(() => button('Park'), 'park button')
   assert.ok(card(page, 'Smart'))
+})
+
+test('quota bars distinguish low, empty and unreported balances', async t => {
+  const backend = makeBackend()
+  backend.accounts = () => ({ management: false, accounts: [
+    { provider: 'anthropic', id: 'a', label: 'Work', bots: [], session: { remaining: 14 }, weekly: { remaining: 0 } },
+    { provider: 'private', id: 'b', label: 'Local', bots: [], session: { remaining: 15 }, weekly: null }
+  ] })
+  const page = await mount(t, backend)
+  const quota = [...page.querySelectorAll('.bm-pool-quota')]
+  assert.deepEqual(quota.map(q => q.dataset.level), ['low', 'empty', 'normal', 'unknown'])
+  assert.equal(quota[1].querySelector('[role="progressbar"]').getAttribute('aria-valuenow'), '0')
+  assert.equal(quota[3].querySelector('[role="progressbar"]'), null)
+  assert.match(quota[3].textContent, /—/)
+  assert.ok(page.querySelector('[aria-label="Anthropic"] svg path'))
+  assert.equal(page.querySelector('.bm-provider-mark[aria-label="private"]').textContent, 'PR')
+})
+
+test('deleting only the confirmed account refreshes the list', async t => {
+  const backend = makeBackend()
+  const row = { provider: 'anthropic', id: 'a1', label: 'Personal', status: 'Available', bots: [] }
+  let deleted = null
+  backend.accounts = () => ({ management: true, accounts: deleted ? [] : [row] })
+  backend.remove = body => { deleted = body; return { ok: true } }
+  const page = await mount(t, backend)
+  const remove = () => page.querySelector('[aria-label="Delete Personal"]')
+  assert.ok(remove())
+  await act(async () => remove().click())
+  assert.match(page.querySelector('[role=dialog]').textContent, /Personal.*anthropic/)
+  await act(async () => page.querySelector('.bm-modal-foot button').click())
+  assert.equal(deleted, null)
+  await act(async () => remove().click())
+  await act(async () => page.querySelector('.bm-modal-foot .bm-btn--danger').click())
+  assert.deepEqual(deleted, { provider: 'anthropic', id: 'a1', confirm: true })
+  assert.equal(remove(), null)
 })
 
 test('account pool polls without overlap and reflects a new backend ranking', async t => {
@@ -671,6 +752,7 @@ test('bot title is visible and searchable alongside the profile identity', async
   for (const term of ['DESK', 'beta', 'legacy']) {
     await act(async () => setValue(search, term))
     assert.equal(page.querySelectorAll('.bm-chip').length, 1, term)
+    assert.equal(page.querySelector('.bm-unassigned').classList.contains('bm-folded'), false)
     const bot = chip(page, 'Research Desk')
     assert.ok(bot)
     assert.match(bot.title, /Research Desk.*beta/)
@@ -1030,7 +1112,7 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
   const dir = mkdtempSync(join(tmpdir(), 'agent-model-ui-'))
   try {
     let navigated = null
-    globalThis.__agentModelTestHost = { navigate: p => { navigated = p } }
+    globalThis.__agentModelTestHost = { navigate: p => { navigated = p }, openSession: (id, opts) => { backend.opened = { id, ...opts } } }
     const shim = join(dir, 'sdk.mjs')
     writeFileSync(shim, "export const ROUTES_AREA = 'routes'\nexport const SIDEBAR_NAV_AREA = 'sidebar.nav'\n" +
       "export const PALETTE_AREA = 'palette'\nexport const host = globalThis.__agentModelTestHost\n")
@@ -1067,6 +1149,9 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
 
     const Page = () => byId.page.render()
     await exercise(Page, backend)
+    assert.equal(backend.opened.id, 'chat-1')
+    assert.equal(backend.opened.profile, 'alpha')
+    assert.equal(backend.opened.workspaceMode, 'bots')
     prefs.clear()
     await checkUsagePreference(t, backend, () => Page, () => {
       assert.equal(window.localStorage.length, 0, 'prefer plugin storage')

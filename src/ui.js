@@ -43,23 +43,36 @@ function createAgentModelApp(env) {
   // helpers
   // ------------------------------------------------------------------------------------------
 
-  const usageKey = 'agent-model.showUsage'
-  function readUsagePreference() {
+  function readPreference(key, fallback) {
     try {
-      const saved = env.storage?.get('showUsage', null)
-      if (typeof saved === 'boolean') return saved
+      const saved = env.storage?.get(key, null)
+      if (saved != null) return saved
     } catch (_e) { /* fall back to browser storage */ }
-    try { return window.localStorage.getItem(usageKey) === 'true' }
-    catch (_e) { return false }
+    try { return JSON.parse(window.localStorage.getItem('agent-model.' + key)) ?? fallback }
+    catch (_e) { return fallback }
   }
 
-  function saveUsagePreference(enabled) {
+  function savePreference(key, value) {
     try {
       const storage = env.storage
-      if (storage) { storage.set('showUsage', enabled); return }
+      if (storage) { storage.set(key, value); return }
     } catch (_e) { /* fall back to browser storage */ }
-    try { window.localStorage.setItem(usageKey, String(enabled)) }
-    catch (_e) { /* storage is optional; keep the in-memory toggle working */ }
+    try { window.localStorage.setItem('agent-model.' + key, JSON.stringify(value)) }
+    catch (_e) { /* optional */ }
+  }
+
+  function useFold(id, initial, revealMatches) {
+    const key = 'fold.' + id
+    const [folded, set] = useState(() => readPreference(key, initial) === true)
+    if (revealMatches) return [false, null]
+    return [folded, () => { set(!folded); savePreference(key, !folded) }]
+  }
+
+  function FoldButton({ name, folded, toggle }) {
+    if (!toggle) return null
+    const label = (folded ? 'Expand ' : 'Minimize ') + name
+    return h(Btn, { className: 'bm-fold', variant: 'ghost', title: label,
+      'aria-label': label, 'aria-expanded': !folded, onClick: toggle }, folded ? '›' : '‹')
   }
 
   function errorText(err) {
@@ -433,7 +446,14 @@ function createAgentModelApp(env) {
     return h('div', {
       className: cx('bm-chip', props.showUsage && 'bm-chip--usage', dragging && 'bm-chip--dragging', props.busy && 'bm-chip--busy'),
       draggable: !props.busy,
-      title: botIdentity(bot) +
+      tabIndex: 0, 'aria-keyshortcuts': 'Enter',
+      onDoubleClick: e => {
+        if (!props.busy && !e.target.closest('button, .bm-select, [role=listbox]')) props.onChat(bot)
+      },
+      onKeyDown: e => {
+        if (e.key === 'Enter' && !e.repeat && e.target === e.currentTarget && !props.busy) props.onChat(bot)
+      },
+      title: botIdentity(bot) + '\nDouble-click to open latest chat' +
         (live ? '\nRunning now: ' + provider + model + '\nDefault: ' + configured : '\nModel: ' + configured) +
         '\n' + fb + (bot.description ? '\n\n' + bot.description : ''),
       onDragStart: e => {
@@ -535,6 +555,7 @@ function createAgentModelApp(env) {
     const [slot, setSlot] = useState(null)
     const [lifted, setLifted] = useState(false)
     const members = props.rank(rule.bots.map(n => bots[n]).filter(Boolean))
+    const [folded, toggle] = useFold(rule.id, false, props.filtered && members.length)
     const drifted = members.filter(b => b.in_sync === false).length
     const ph = health[rule.primary_key]
     const fbs = fallbacksOf(rule)
@@ -600,7 +621,7 @@ function createAgentModelApp(env) {
       }
     }
     return h('section', Object.assign({
-      className: cx('bm-card', 'bm-zone', over && 'bm-zone--over', bad && 'bm-card--bad', lifted && 'bm-card--lifted',
+      className: cx('bm-card', 'bm-zone', folded && 'bm-folded', over && 'bm-zone--over', bad && 'bm-card--bad', lifted && 'bm-card--lifted',
         slot && 'bm-card--slot-' + slot),
       'aria-label': 'Rule ' + rule.name
     }, handlers, cardDrag),
@@ -611,7 +632,8 @@ function createAgentModelApp(env) {
       h('div', { className: 'bm-card-tools' },
         drifted ? h(Btn, { variant: 'warn', icon: '\u21BB', disabled: busy, title: drifted + ' bot(s) drifted from this rule. Re-apply the rule to them.', onClick: () => props.onApply(rule) }, 'Apply') : null,
         h(Btn, { variant: 'ghost', disabled: busy, title: 'Edit rule', onClick: () => props.onEdit(rule) }, 'Edit'),
-        h(Btn, { variant: 'ghost', disabled: busy, title: 'Delete rule', onClick: () => props.onDelete(rule) }, 'Delete'))),
+        h(Btn, { variant: 'ghost', disabled: busy, title: 'Delete rule', onClick: () => props.onDelete(rule) }, 'Delete'),
+        h(FoldButton, { name: rule.name, folded, toggle }))),
     h(ModelLine, { label: 'Default', route: rule.primary, health: ph }),
     fbs.length
       ? fbs.map((r, i) => h(ModelLine, { key: 'fb' + i, label: fbs.length > 1 ? 'Fallback ' + (i + 1) : 'Fallback', route: r, health: health[fkeys[i]] }))
@@ -623,13 +645,15 @@ function createAgentModelApp(env) {
   }
 
   function UnassignedColumn(props) {
+    const [folded, toggle] = useFold('unassigned', true, props.filtered && props.bots.length)
     const [over, zone] = useDropZone(name => props.onMove(name, null))
     return h('section', Object.assign({
-      className: cx('bm-unassigned', 'bm-zone', over && 'bm-zone--over'),
+      className: cx('bm-unassigned', 'bm-zone', folded && 'bm-folded', over && 'bm-zone--over'),
       'aria-label': 'Unassigned bots'
     }, zone),
     h('div', { className: 'bm-card-head' },
-      h('div', { className: 'bm-card-title' }, 'Unassigned', h('span', { className: 'bm-count' }, props.bots.length))),
+      h('div', { className: 'bm-card-title' }, 'Unassigned', h('span', { className: 'bm-count' }, props.bots.length)),
+      h(FoldButton, { name: 'Unassigned', folded, toggle })),
     h('p', { className: 'bm-hint' }, 'Bots here keep the model they have now. Drag one onto a rule to apply it, or onto empty space to make a new rule from its models.'),
     h('div', { className: 'bm-chips' },
       props.bots.length
@@ -946,9 +970,16 @@ function createAgentModelApp(env) {
           : null))
   }
 
+  const COMPACTION = [
+    { value: 'default', label: 'Keep agent setting' },
+    { value: 'hermes', label: 'Hermes', hint: 'Hermes manages compaction' },
+    { value: 'provider', label: 'Provider', hint: 'Hermes fallback if unsupported' }
+  ]
+
   function RuleEditor(props) {
     const rule = props.rule
     const [name, setName] = useState(rule ? rule.name : '')
+    const [compaction, setCompaction] = useState(rule?.compaction || 'default')
     // One ordered chain: item 0 is the default model, the rest are fallbacks in the order Hermes
     // tries them. Dragging a model (or its arrow buttons) moves it anywhere in the chain, so it can
     // become the default. New rules start with NO fallback; "+ Add fallback model" appends.
@@ -1081,7 +1112,7 @@ function createAgentModelApp(env) {
       if (!valid || saving) return
       setSaving(true)
       setErr('')
-      const body = { name: name.trim(), primary: routeOrNull(primary), fallbacks: filled.map(routeOrNull) }
+      const body = { name: name.trim(), compaction, primary: routeOrNull(primary), fallbacks: filled.map(routeOrNull) }
       props.onSave(body).then(() => props.onClose()).catch(e => { setErr(errorText(e)); setSaving(false) })
     }
 
@@ -1099,6 +1130,14 @@ function createAgentModelApp(env) {
       h('label', { className: 'bm-field' },
         h('span', null, 'Rule name'),
         h('input', { className: 'bm-input', value: name, maxLength: 64, autoFocus: true, placeholder: 'e.g. Fast & cheap', onChange: e => setName(e.target.value) })),
+      h('div', { className: 'bm-field' },
+        h('span', null, 'Context compaction'),
+        h(Select, {
+          className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
+          label: 'Context compaction', options: COMPACTION, value: compaction, onChange: setCompaction
+        }, h('span', null, COMPACTION.find(o => o.value === compaction)?.label || 'Keep agent setting'),
+        h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')),
+        compaction === 'provider' ? h('small', null, 'Uses native compaction where supported. Otherwise Hermes handles it.') : null),
       // One keyed list, so React keeps each model's fields (and its check) as it changes role.
       h('fieldset', Object.assign({ className: cx('bm-fieldset', 'bm-chain', dropAt && dropAt.k === '__end' && 'bm-fieldset--drop') }, sectionDrop),
         h('legend', null, 'Models'),
@@ -1268,13 +1307,50 @@ function createAgentModelApp(env) {
       h('button', { type: 'submit', hidden: true })))
   }
 
+  // Inlined by the build: no remote logos, account identifiers or raw SVG markup.
+  const PROVIDER_PATHS = /* PROVIDER_PATHS */ {}
+  const MARKS = new Map(Object.entries({
+    'openai-codex': ['codex', 'OpenAI Codex'], 'openai-api': ['codex', 'OpenAI'], openai: ['codex', 'OpenAI'],
+    anthropic: ['claude', 'Anthropic'], 'google-ai-ultra': ['gemini', 'Google AI Ultra'],
+    'github-copilot': ['copilot', 'GitHub Copilot'], 'xai-oauth': ['xai', 'xAI'],
+    'kimi-coding': ['kimi', 'Kimi'], 'qwen-oauth': ['qwen', 'Qwen'],
+    'opencode-zen': ['opencode', 'OpenCode Zen'], 'opencode-go': ['opencode', 'OpenCode Go']
+  }))
+
+  function ProviderMark({ provider }) {
+    const [icon, label] = MARKS.get(provider) || [provider, provider]
+    const paths = PROVIDER_PATHS[icon]
+    return h('span', { className: 'bm-provider-mark', title: label, role: 'img', 'aria-label': label },
+      Array.isArray(paths) ? h('svg', { viewBox: '0 0 24 24', fill: 'currentColor', fillRule: 'evenodd', 'aria-hidden': true },
+        paths.map((d, i) => h('path', { key: i, d }))) : (label || '?').slice(0, 2).toUpperCase())
+  }
+
   function AccountQuota({ name, quota }) {
-    return h('div', { className: 'bm-pool-quota' }, h('span', { className: 'bm-muted' }, name),
-      h('strong', null, quota ? quota.remaining + '%' : '—'),
+    const left = Number.isFinite(quota?.remaining) ? Math.max(0, Math.min(100, quota.remaining)) : null
+    return h('div', { className: 'bm-pool-quota', 'data-level': left === null ? 'unknown' : left === 0 ? 'empty' : left < 15 ? 'low' : 'normal' },
+      h('span', { className: 'bm-muted' }, name), h('strong', null, left === null ? '—' : left + '%'),
+      left !== null ? h('span', { className: 'bm-meter', role: 'progressbar', 'aria-label': name,
+        'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': left },
+        h('span', { style: { width: left + '%' } })) : null,
       quota?.reset_at ? h('small', { className: 'bm-muted' }, 'Resets ', resetText(quota.reset_at)) : null)
   }
 
+  const accountKey = row => row.provider + ':' + row.id
+
   function AccountPool({ bots }) {
+    const [hidden, setHidden] = useState(() => {
+      const keys = readPreference('hiddenAccounts', [])
+      return new Set(Array.isArray(keys) ? keys : [])
+    })
+    const [reveal, setReveal] = useState(false)
+    const toggleHidden = key => {
+      const next = new Set(hidden)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      savePreference('hiddenAccounts', [...next])
+      setHidden(next)
+      if (!next.size) setReveal(false)
+    }
     const [data, setData] = useState(null)
     const [error, setError] = useState('')
     const [add, setAdd] = useState(null)
@@ -1299,12 +1375,17 @@ function createAgentModelApp(env) {
       const timer = window.setInterval(() => { if (!document.hidden) load() }, ACCOUNT_MS)
       return () => { mounted.current = false; window.clearInterval(timer) }
     }, [load])
-    const park = async row => {
+    const [deleting, setDeleting] = useState(null)
+    const change = async (row, remove = false) => {
       if (mutating.current) return
       mutating.current = true
       setBusy(true)
       try {
-        await poolPost('/park', { provider: row.provider, id: row.id, parked: row.status !== 'Parked' })
+        const account = { provider: row.provider, id: row.id }
+        if (remove) {
+          setDeleting(null)
+          await poolPost('/delete', { ...account, confirm: true })
+        } else await poolPost('/park', { ...account, parked: row.status !== 'Parked' })
         await inflight.current
         mutating.current = false
         await load()
@@ -1319,32 +1400,52 @@ function createAgentModelApp(env) {
       setAdd(null)
       Promise.resolve(inflight.current).then(load)
     }, [load])
+    const count = data?.accounts.filter(row => hidden.has(accountKey(row))).length
     const identities = new Map(bots.map(b => [b.name, b.bot_title || b.display_name || b.name]))
     return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Pool' },
       h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Pool'),
-        h('div', { className: 'bm-card-tools' }, h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh account pool' }, 'Refresh'),
+        h('div', { className: 'bm-card-tools' },
+          count ? h(Btn, { variant: 'ghost', 'aria-label': 'Show hidden accounts', 'aria-pressed': reveal,
+            onClick: () => setReveal(!reveal) }, (reveal ? 'Hide' : 'Show') + ' hidden (' + count + ')') : null,
+          h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh account pool' }, 'Refresh'),
           h(Btn, { variant: 'primary', icon: '+', disabled: !data?.signin?.length || busy, onClick: () => setAdd(data.signin) }, 'Add Account'))),
-      h('p', { className: 'bm-muted bm-pool-help' }, 'Shared Hermes accounts ranked by weekly quota left per hour until reset, then by session quota when weekly limits aren’t reported. Bot usage is shown only for tracked running turns.'),
-      data ? h('p', { className: 'bm-muted bm-pool-help' },
-        !data.management ? (data.management_note || 'Enable the Hermes account-pool plugin (4.x) to manage these accounts.')
-          : data.rotation === 'scheduled' ? 'Scheduled account-pool balancing is on. Hermes selects credentials within each provider.'
-            : 'Hermes failover remains available. Enable the account-pool balance timer for scheduled quota-based rotation.') : null,
       error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
       !data ? (error ? null : h('p', { className: 'bm-muted' }, 'Loading accounts…'))
         : !data.accounts.length ? h('p', { className: 'bm-muted' }, 'No shared credentials in the Hermes account pool.')
           : h('ol', { className: 'bm-pool-list' }, data.accounts.map(row => {
+            const key = accountKey(row)
+            const masked = hidden.has(key)
+            if (masked && !reveal) return null
+            const eye = (masked ? 'Show ' : 'Hide ') + row.label
             const action = row.status === 'Parked' ? 'Unpark' : 'Park'
-            return h('li', { className: 'bm-pool-row', key: row.provider + ':' + row.id },
-              h('div', { className: 'bm-pool-identity' }, h('strong', null, row.label),
-                h('small', { className: 'bm-muted' }, [row.provider, row.login, row.id].join(' · ')),
+            return h('li', { className: 'bm-pool-row', key },
+              h('div', { className: 'bm-pool-identity' }, h(ProviderMark, { provider: row.provider }), h('strong', null, row.label),
                 h('span', { className: 'bm-pool-status', 'data-status': row.status }, row.status),
                 row.reason || row.cooldown_until ? h('small', { className: 'bm-muted' }, row.reason || ('Retry after ' + resetText(row.cooldown_until))) : null),
-              h(AccountQuota, { name: 'Weekly left', quota: row.weekly }), h(AccountQuota, { name: 'Session left', quota: row.session }),
-              h('div', { className: 'bm-pool-bots' }, h('span', { className: 'bm-muted' }, 'Bots using this account'),
-                row.bots.length ? row.bots.map(b => h('small', { key: b.name + ':' + b.model }, (identities.get(b.name) || b.name) + ' · ' + b.model))
-                  : h('small', { className: 'bm-muted' }, 'None observed')),
-              h(Btn, { disabled: !data.management || busy, onClick: () => park(row), 'aria-label': action + ' ' + row.label }, action))
+              h(AccountQuota, { name: 'Session left', quota: row.session }), h(AccountQuota, { name: 'Weekly left', quota: row.weekly }),
+              h('div', { className: 'bm-pool-bots' }, row.bots.map(b =>
+                h('small', { key: b.name + ':' + b.model }, (identities.get(b.name) || b.name) + ' · ' + b.model))),
+              h('div', { className: 'bm-pool-actions' },
+                h(Btn, { disabled: !data.management || busy, title: data.management_note || action,
+                  onClick: () => change(row), 'aria-label': action + ' ' + row.label }, action),
+                h(Btn, { variant: 'ghost', title: eye, 'aria-label': eye, onClick: () => toggleHidden(key) },
+                  h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
+                    h('path', { d: 'M2 12Q12 -3 22 12Q12 27 2 12Z' }), h('circle', { cx: 12, cy: 12, r: 3 }),
+                    masked ? h('path', { d: 'M3 3L21 21' }) : null)),
+                h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: !data.management || busy,
+                  title: data.management_note || 'Delete account', 'aria-label': 'Delete ' + row.label, onClick: () => setDeleting(row) },
+                  h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
+                    h('path', { d: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7' })))))
           })),
+      deleting ? h(Modal, {
+        title: 'Delete account?', onClose: () => setDeleting(null),
+        footer: [
+          h(Btn, { key: 'cancel', variant: 'ghost', onClick: () => setDeleting(null) }, 'Cancel'),
+          h(Btn, { key: 'delete', variant: 'danger', disabled: busy || !data.management,
+            onClick: () => change(deleting, true) }, 'Delete')
+        ]
+      }, h('p', null, 'Remove ', h('strong', null, deleting.label), ' (', deleting.provider, ' · ', deleting.id,
+        ') from the shared Hermes pool? This affects all agents using it. You may need to sign in again.')) : null,
       add ? h(AddAccount, { options: add, onClose: () => setAdd(null), onAdded }) : null)
   }
 
@@ -1360,15 +1461,25 @@ function createAgentModelApp(env) {
     // Each board refresh bumps this; a newer request retires the previous effect's response.
     // Counts are always loaded (they order the agents); the toggle only shows them on the cards.
     const [usageRequest, setUsageRequest] = useState(1)
-    const [showUsage, setShowUsage] = useState(readUsagePreference)
+    const [showUsage, setShowUsage] = useState(() => readPreference('showUsage', false) === true)
     const toggleUsage = () => {
       setShowUsage(!showUsage)
-      saveUsagePreference(!showUsage)
+      savePreference('showUsage', !showUsage)
     }
     const [usage, setUsage] = useState(null)
     const [filter, setFilter] = useState('')
     const [toasts, toast, dismiss] = useToasts()
     const alive = useRef(true)
+    const chatRequest = useRef(0)
+    const openChat = async bot => {
+      const seq = ++chatRequest.current
+      try {
+        const chat = await request('/latest-chat?bot=' + encodeURIComponent(bot.name))
+        if (alive.current && seq === chatRequest.current) await env.openChat(bot.name, chat)
+      } catch (e) {
+        if (alive.current && seq === chatRequest.current) toast('error', errorText(e))
+      }
+    }
     const followUp = useRef(null)
     const rootRef = useRef(null)
     const scheme = useColorScheme(rootRef)
@@ -1557,14 +1668,14 @@ function createAgentModelApp(env) {
       body = h('div', { className: 'bm-muted bm-loading' }, 'Loading bots\u2026')
     } else {
       const renderChip = (bot, rule) => h(BotChip, {
-        key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, showUsage, usage
+        key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, onChat: openChat, showUsage, usage
       })
       const rank = list => rankBots(list, usage)
       body = h('div', { className: 'bm-body' },
         h(UnassignedColumn, { bots: view.unassigned, renderChip, rank, filtered: Boolean(filter.trim()), onMove: move }),
         h('div', { className: 'bm-rules' },
           state.rules.map(r => h(RuleCard, {
-            key: r.id, rule: r, renderChip, rank, bots: view.byName, health: state.health, busy,
+            key: r.id, rule: r, renderChip, rank, filtered: Boolean(filter.trim()), bots: view.byName, health: state.health, busy,
             onMove: move, onEdit: rule => setEditor({ rule }), onDelete: rule => setConfirm(rule), onApply: applyRule,
             onReorder: dropRule, onStep: stepRule
           })),
@@ -1580,7 +1691,7 @@ function createAgentModelApp(env) {
 
     return h('div', Object.assign({ className: cx('bm-root', createOver && 'bm-root--create'), ref: rootRef, style: scheme ? { colorScheme: scheme } : undefined }, pageDrop),
       h('header', { className: 'bm-head' },
-        h('div', { className: 'bm-head-text' }, h('h1', null, 'Configure your agent teams')),
+        h('div', { className: 'bm-head-text' }, h('h1', null, 'Model Configuration')),
         h('div', { className: 'bm-head-actions' },
           view && view.warnings ? h('span', { className: 'bm-warn', title: 'Some rules use a model that is outdated or not usable' },
             h('span', { className: 'bm-warn-icon' }, '\u26A0'), h('span', { className: 'bm-warn-text' }, view.warnings + (view.warnings === 1 ? ' rule needs' : ' rules need') + ' attention')) : null,
@@ -1595,12 +1706,7 @@ function createAgentModelApp(env) {
             onClick: () => { if (!refreshing) refresh(true) },
             title: refreshing ? 'Checking models\u2026' : 'Reload bots and re-check models'
           }, h('span', { className: cx('bm-refresh-icon', refreshing && 'bm-refresh-icon--spin'), 'aria-hidden': 'true' }, '\u21BB'), 'Refresh'),
-          h(Btn, { variant: 'primary', icon: '+', onClick: () => setEditor({ rule: null }) }, 'New rule')),
-        // Full-width row under the title + actions, so the description runs across the page.
-        h('p', { className: 'bm-muted bm-desc' },
-          'Drag a bot onto a rule to apply its models. ',
-          h('strong', { className: 'bm-tip' }, 'Tip:'), ' drag a bot onto empty space to copy its models into a new rule. ',
-          'Drag a rule card by its blank space to reorder rules. Running bots come first, then the busiest over 7 days; a ring marks a running bot and shows the model it is on now. Toggle the Token usage chart to show counts on each card; hover a card for details.')),
+          h(Btn, { variant: 'primary', icon: '+', onClick: () => setEditor({ rule: null }) }, 'New rule'))),
       showUsage && usage?.error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, 'Could not load token usage: ' + usage.error) : null,
       state && loadError ? h('div', { className: 'bm-banner bm-banner--error' }, 'Refresh failed: ' + loadError) : null,
       state && env.version && state.backend_version !== env.version
@@ -1673,10 +1779,7 @@ const AGENT_MODEL_CSS = `
 .bm-ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .bm-head { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; margin-bottom: 18px; }
 .bm-head h1 { font-size: 20px; font-weight: 600; margin: 0; }
-.bm-head p { margin: 0; }
 .bm-head-text { flex: 0 1 auto; min-width: 0; }
-.bm-desc { flex: 1 0 100%; }
-.bm-tip { color: var(--bm-fg); font-weight: 600; }
 .bm-head-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
 .bm-input.bm-search { width: 200px; }
 @container (max-width: 490px) {
@@ -1689,7 +1792,10 @@ const AGENT_MODEL_CSS = `
   .bm-body { grid-template-columns: 280px minmax(0, 1fr); }
   .bm-unassigned { position: sticky; top: 0; }
 }
-.bm-rules { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 16px; align-items: start; }
+.bm-body:has(> .bm-unassigned.bm-folded) { grid-template-columns: 40px minmax(0, 1fr); gap: 10px; }
+.bm-rules { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; min-width: 0; }
+.bm-rules > .bm-card { flex: 1 1 300px; min-width: 0; max-width: 100%; }
+.bm-rules > .bm-card.bm-folded { flex: 0 0 40px; }
 .bm-zone { border: 1px solid var(--bm-border); border-radius: 10px; background: var(--bm-card); padding: 12px; transition: border-color .12s, box-shadow .12s, background-color .12s; }
 .bm-zone--over { border-color: var(--bm-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bm-accent) 35%, transparent); background: color-mix(in srgb, var(--bm-accent) 7%, var(--bm-card)); }
 .bm-unassigned { border-style: dashed; }
@@ -1699,6 +1805,12 @@ const AGENT_MODEL_CSS = `
 .bm-card-tools { display: flex; gap: 2px; flex-shrink: 0; }
 .bm-count { font-size: 11px; font-weight: 500; color: var(--bm-muted); border: 1px solid var(--bm-border); border-radius: 999px; padding: 0 7px; line-height: 17px; }
 .bm-hint { margin: 0 0 10px; color: var(--bm-muted); font-size: 12px; }
+.bm-zone.bm-folded { width: 40px; padding: 5px; min-height: 174px; align-self: stretch; }
+.bm-folded > :not(.bm-card-head), .bm-folded .bm-card-tools > :not(.bm-fold) { display: none; }
+.bm-folded > .bm-card-head { flex-direction: column-reverse; justify-content: flex-end; margin: 0; }
+.bm-folded .bm-card-title { writing-mode: vertical-rl; font-size: 13px; max-height: 210px; }
+.bm-folded .bm-count { writing-mode: horizontal-tb; padding: 0 4px; }
+.bm-btn.bm-fold { width: 26px; padding: 0; font-size: 20px; line-height: 1; }
 .bm-model { padding: 6px 0; border-top: 1px solid var(--bm-border); }
 .bm-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .bm-model-label { width: 74px; flex-shrink: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--bm-muted); }
@@ -1758,6 +1870,7 @@ const AGENT_MODEL_CSS = `
   box-shadow: 0 8px 24px rgba(0, 0, 0, .25); text-align: left; font-size: 11px; line-height: 16px;
   opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .12s ease;
 }
+.bm-chip:focus-visible { outline: 2px solid var(--bm-accent); outline-offset: 2px; }
 .bm-chip:hover .bm-usage-detail, .bm-chip:focus-within .bm-usage-detail { opacity: 1; visibility: visible; }
 .bm-chip--dragging .bm-usage-detail, .bm-chip:has(.bm-select-btn[aria-expanded="true"]) .bm-usage-detail { opacity: 0; visibility: hidden; }
 .bm-usage-detail-head { font-weight: 600; margin-bottom: 2px; }
@@ -1868,21 +1981,38 @@ const AGENT_MODEL_CSS = `
 .bm-foot-note { margin-right: auto; font-size: 12px; }
 .bm-pool { margin-top: 16px; }
 .bm-pool h2 { margin: 0; }
-.bm-pool-help { margin: 4px 0 8px; font-size: 12px; }
-.bm-pool-list { display: grid; gap: 6px; margin: 10px 0 0; padding: 0; list-style: none; }
-.bm-pool-row { display: grid; grid-template-columns: minmax(136px, 1.3fr) repeat(2, minmax(98px, .65fr)) minmax(126px, 1fr) auto; align-items: start; gap: 8px 14px; padding: 8px 10px; border: 1px solid var(--bm-border); border-radius: 8px; background: var(--bm-elev); }
-.bm-pool-row > div { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.bm-pool .bm-card-tools { flex-wrap: wrap; justify-content: flex-end; flex-shrink: 1; }
+.bm-pool-list { display: grid; margin: 0; padding: 0; list-style: none; container-type: inline-size; }
+.bm-pool-row { display: grid; grid-template-columns: minmax(128px, 1.3fr) repeat(2, minmax(110px, .8fr)) minmax(90px, 1fr) auto; align-items: center; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--bm-border); font-size: 12px; }
+.bm-pool-row > div { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 6px; min-width: 0; overflow-wrap: anywhere; }
+.bm-pool-row .bm-pool-actions { flex-wrap: nowrap; gap: 2px; }
+.bm-pool-actions .bm-btn { padding: 3px 6px; min-height: 26px; font-size: 12px; }
+.bm-pool-actions .bm-trash:hover { color: var(--bm-err-c); }
 .bm-pool-row strong { font-weight: 600; }
 .bm-pool-row small, .bm-pool-row .bm-muted { font-size: 11px; }
-.bm-pool-status { margin-top: 2px; padding: 1px 6px; border: 1px solid var(--bm-border); border-radius: 10px; font-size: 11px; color: var(--bm-muted); }
+.bm-provider-mark { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; font-size: 10px; font-weight: 700; }
+.bm-provider-mark svg { width: 100%; height: 100%; }
+.bm-pool-quota { --ink: var(--bm-fg); --tip: light-dark(var(--ink), #fff); font-variant-numeric: tabular-nums; }
+.bm-pool-quota[data-level="low"] { --ink: var(--bm-warn-c); --tip: var(--ink); }
+.bm-pool-quota[data-level="empty"] { --ink: var(--bm-err-c); --tip: var(--ink); }
+.bm-pool-quota strong { margin-left: auto; color: var(--ink); }
+.bm-pool-quota small { flex-basis: 100%; }
+.bm-meter { flex: 0 0 100%; height: 4px; margin: 2px 0; border-radius: 2px; background: color-mix(in srgb, var(--bm-fg) 9%, transparent); box-shadow: inset 0 1px 0 #0001; }
+.bm-meter > span { display: block; height: 100%; position: relative; border-radius: inherit;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--ink) 72%, transparent) calc(100% - 18px), var(--ink) calc(100% - 3px), var(--tip)); }
+.bm-meter > span::after { content: ''; position: absolute; right: 0; width: min(14px,100%); height: 100%; border-radius: inherit; box-shadow: 5px 0 9px -2px color-mix(in srgb, var(--ink) 35%, transparent); }
+@media (prefers-reduced-motion: no-preference) { .bm-meter > span { transition: width 320ms ease-out; } }
+.bm-pool-status { padding: 0 5px; border: 1px solid var(--bm-border); border-radius: 10px; font-size: 11px; color: var(--bm-muted); }
 .bm-pool-status[data-status="Active"] { color: var(--bm-ok-c); }
 .bm-pool-status[data-status="Rate-Limited"] { color: var(--bm-warn-c); }
-.bm-pool-list { container-type: inline-size; }
-@container (max-width: 570px) {
-  .bm-pool-row { grid-template-columns: 1fr 1fr auto; }
-  .bm-pool-identity { grid-column: 1 / 3; }
-  .bm-pool-row > .bm-btn { grid-column: 3; grid-row: 1; }
+@container (max-width: 660px) {
+  .bm-pool-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .bm-pool-row .bm-pool-actions { grid-column: 2; grid-row: 1; justify-content: flex-end; }
   .bm-pool-bots { grid-column: 1 / -1; }
+  .bm-pool-bots:empty { display: none; }
+}
+@container (max-width: 300px) {
+  .bm-pool-identity, .bm-pool-row .bm-pool-actions { grid-column: 1 / -1; grid-row: auto; }
 }
 .bm-banner { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--bm-border); margin-bottom: 12px; }
 .bm-banner--error { border-color: color-mix(in srgb, var(--bm-err-c) 60%, transparent); color: var(--bm-err-c); }

@@ -1,7 +1,7 @@
-"""Read-only projection of the shared Hermes pool and adapter for account-pool 4.x.
+"""Shared Hermes pool inventory, priority and account-pool 4.x management.
 
-The companion owns parking, OAuth, tracking and the balance timer. This module never writes
-credential data, changes bot routing, or runs balance from a dashboard poll.
+The companion owns parking, OAuth, tracking and the balance timer. Only explicit
+management actions and owner-side lifecycle hooks may change pool state.
 """
 from __future__ import annotations
 
@@ -151,6 +151,13 @@ def quota(window, now):
     return {'remaining': round(100 - min(100, max(0, used)), 2), 'reset_at': reset}
 
 
+def _window_key(q, now):
+    reset = q['reset_at']
+    if reset is not None and reset > now:
+        return 0, -q['remaining'] / max((reset - now) / 3600, 1 / 60)
+    return 1, -q['remaining']
+
+
 def rank_accounts(accounts, now):
     """Weekly percentage points left per hour until reset; fall back to session headroom.
 
@@ -162,10 +169,7 @@ def rank_accounts(accounts, now):
             q = row[name]
             if q is None:
                 continue
-            reset = q['reset_at']
-            if reset is not None and reset > now:
-                return group * 2, -q['remaining'] / max((reset - now) / 3600, 1 / 60), row['provider'], row['id']
-            return group * 2 + 1, -q['remaining'], row['provider'], row['id']
+            return group, *_window_key(q, now), row['provider'], row['id']
         return 4, 0, row['provider'], row['id']
     return sorted(accounts, key=key)
 
@@ -188,13 +192,15 @@ def _tracked_bots(root, live, now):
     return {k: [{'name': b, 'model': m} for b, m in sorted(pairs)] for k, pairs in by_account.items()}
 
 
-def _quota_for_entry(entry, now, requests):
+def _quota_for_entry(entry, now, requests, *, model=None):
     from agent.account_usage_cache import _identity_id_for, cached_account_usage, snapshot_is_stale
 
     if entry.provider not in USAGE_PROVIDERS or entry.auth_type != 'oauth' or not entry.runtime_api_key:
         return None, None, None, False
     # Never send a stored token to an arbitrary custom endpoint from this page.
     url = entry.runtime_base_url
+    if entry.provider == 'anthropic' and url and url.rstrip('/') not in ('https://api.anthropic.com', 'https://api.anthropic.com/v1'):
+        return None, None, None, False
     if entry.provider == 'openai-codex' and url:
         try:
             parts = urlsplit(url)
@@ -216,7 +222,117 @@ def _quota_for_entry(entry, now, requests):
     windows = {w.label: quota(w, now) for w in snap.windows if w.scope == 'account'}
     weekly = windows.get('Weekly') or windows.get('Current week')
     session = windows.get('Session') or windows.get('Current session')
-    return weekly, session, snap.fetched_at.timestamp(), any(q and q['remaining'] <= 0 for q in windows.values())
+    exhausted = any(q and q['remaining'] <= 0 for q in windows.values())
+    # Family limits are additional caps, not a reason to bench the login on other models.
+    if model and entry.provider == 'anthropic':
+        for w in snap.windows:
+            if w.scope != 'model' or w.label not in ('Opus week', 'Sonnet week'):
+                continue
+            if w.label.split()[0].lower() not in model.lower():
+                continue
+            family = quota(w, now)
+            if family:
+                exhausted |= family['remaining'] <= 0
+                if weekly is None or _window_key(family, now) > _window_key(weekly, now):
+                    weekly = family
+    return weekly, session, snap.fetched_at.timestamp(), exhausted
+
+
+def rank_available(entries, model):
+    """Rank eligible candidates without changing native availability."""
+    now, rows = time.time(), []
+    for entry in entries:
+        weekly, session, _, exhausted = _quota_for_entry(entry, now, [], model=model)
+        rows.append({'entry': entry, 'weekly': weekly, 'session': session,
+                     'provider': entry.provider, 'id': entry.id, 'exhausted': exhausted})
+    usable = [r for r in rows if not r['exhausted'] and (r['weekly'] or r['session'])]
+    unknown = [r for r in rows if not r['exhausted'] and not (r['weekly'] or r['session'])]
+    # With no comparable data keep the companion's existing priority. Never remove
+    # a candidate: Hermes owns endpoint filters, retries and the final admission.
+    ranked = rank_accounts(usable, now)
+    # Reorder only measured session slots for new picks. At 15% and above
+    # normal quota/hour order wins; below it, prefer more session headroom.
+    # Unknown readings aren't evidence of a better alternative. No parking,
+    # cooldowns or forced migration of an existing conversation.
+    measured = iter(sorted((r for r in ranked if r['session']),
+                           key=lambda r: min(15, r['session']['remaining']), reverse=True))
+    ranked = [next(measured) if r['session'] else r for r in ranked]
+    return [r['entry'] for r in ranked + unknown + [r for r in rows if r['exhausted']]]
+
+
+def prioritize_shared(model=None):
+    """Prepare fill_first at session boundaries, never from a dashboard GET.
+
+    Keep the shared store owner and companion lock. No model pins, forced
+    rotation, new scheduler, or writes on a missing/ambiguous quota reading.
+    """
+    from hermes_cli.config import load_config_readonly
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root()
+    if management_block(root):
+        return
+    api = companion(root)
+    if api is None:
+        return
+    route = load_config_readonly().get('model') or {}
+    default = route.get('default') if isinstance(route, dict) else None
+    # Other agents and fallback routes can use a different provider from the
+    # dashboard owner. Prepare each independently. Native selection still filters
+    # the resulting order by the exact requested model and endpoint at pick time.
+    for provider in USAGE_PROVIDERS:
+        family = (model or default) if provider == 'anthropic' else None
+        _prioritize_provider(root, api, provider, family)
+
+
+def _prioritize_provider(root, api, provider, model):
+    from agent.account_usage_cache import refresh_account_usage_entries_async
+    from agent.credential_pool import PooledCredential, get_pool_strategy
+    from agent.credential_pool_selection import eligible_pool_entries
+    from hermes_cli.auth import read_credential_pool
+
+    if get_pool_strategy(provider) != 'fill_first':
+        return
+    raw = read_credential_pool(provider)
+    if len(raw) < 2:
+        return
+    entries = [PooledCredential.from_dict(provider, r) for r in raw]
+    candidates = sorted(eligible_pool_entries(entries, model=model), key=lambda e: e.priority)
+    if len(candidates) < 2:
+        return
+    requests = []
+    now = time.time()
+    cold = [_quota_for_entry(e, now, requests, model=model)[2] is None for e in candidates]
+    if requests:
+        # The native cache throttles refreshes per login. Bound cold-start delay;
+        # the next hook can use any readings that arrive later.
+        threads = refresh_account_usage_entries_async(requests)
+        if any(cold) and threads:
+            threads[0].join(timeout=0.6)
+    with api._exclusive():
+        parks = {p.get('id') for p in api.core._read_parked() if p.get('_provider') == provider}
+        rows = [e for e in candidates if e.id not in parks and not api.core._park_mark(e)]
+        if len(rows) < 2:
+            return
+        ranked = rank_available(rows, model)
+        if rows == ranked:
+            return
+        # Re-check ownership, membership and status after the asynchronous quota fetch.
+        if management_block(root) or get_pool_strategy(provider) != 'fill_first':
+            return
+        pool = api.core._pool(provider)
+        entries = pool.entries()
+        current = [e for e in eligible_pool_entries(entries, model=model)
+                   if e.id not in parks and not api.core._park_mark(e)]
+        if pool.provider != provider or current != rows:
+            return
+        # Preserve the positions of other rows, including parked and model-limited logins.
+        order = iter(e.id for e in ranked)
+        ids = {e.id for e in rows}
+        target = [next(order) if e.id in ids else e.id for e in entries]
+        for index, entry_id in enumerate(target):
+            if pool.entries()[index].id != entry_id:
+                pool.move_entry(entry_id, index)
 
 
 def inventory(root, live, api, block=None):
@@ -296,6 +412,8 @@ def _usable(entry, now, parked):
     and no exhausted quota window. Model-scoped cooldowns don't make a whole account unusable."""
     from agent.credential_pool import _exhausted_until
 
+    if not (entry.runtime_api_key or '').strip():
+        return False  # A missing env-backed secret leaves a metadata-only row.
     if entry.last_status == 'dead' or (entry.provider, entry.id) in parked or entry.last_error_reason == 'parked':
         return False
     until = _exhausted_until(entry)
@@ -305,6 +423,75 @@ def _usable(entry, now, parked):
         return not _quota_for_entry(entry, now, [])[3]
     except (ImportError, ValueError, TypeError, OSError):
         return True
+
+
+def _codex_aliases(entry, entries):
+    """Only a matching grant can own the canonical device_code seeder.
+
+    A manual add may mirror the singleton under a different ID. A shared label,
+    email, or source alone is not evidence of the same login.
+    """
+    from hermes_cli.auth import get_provider_auth_state
+
+    if entry.provider != 'openai-codex' or entry.source not in ('device_code', 'manual:device_code'):
+        return set()
+    tokens = (get_provider_auth_state(entry.provider) or {}).get('tokens') or {}
+    field = 'refresh_token' if tokens.get('refresh_token') else 'access_token'
+    grant = tokens.get(field)
+    if not grant or getattr(entry, field) != grant:
+        return set()
+    return {e.id for e in entries if e.source in ('device_code', 'manual:device_code')
+            and getattr(e, field) == grant}
+
+
+def delete_account(api, provider, entry_id, held_path):
+    """Remove the confirmed shared login, including its exact singleton mirror. Never treat a stale ID as a label/index,
+    or erase credentials in another application or the user's environment."""
+    from agent.credential_sources import find_removal_step
+    from hermes_cli.auth import read_credential_pool, suppress_credential_source
+
+    core = api.core
+    with api._exclusive():
+        if not any(r.get('id') == entry_id for r in read_credential_pool(provider) if isinstance(r, dict)):
+            return 'missing'
+        pool = core._pool(provider)
+        parks = core._read_parked()
+        listed = {(p.get('_provider'), p.get('id')) for p in parks}
+        with pool._lock:
+            entries = pool.entries()
+            matches = [e for e in entries if e.id == entry_id]
+            if len(matches) != 1 or pool.provider != provider:
+                return 'missing'
+            entry = matches[0]
+            aliases = _codex_aliases(entry, entries)
+            targets = aliases | {entry_id}
+            now = time.time()
+            if any(e.id in targets and _usable(e, now, listed) for e in entries) and not any(
+                    e.id not in targets and _usable(e, now, listed) for e in entries):
+                return 'last'
+            # Suppress only an actual seed source, never every manual login.
+            if aliases:
+                suppress_credential_source(provider, 'device_code')
+            elif not entry.source.startswith('manual:') and find_removal_step(provider, entry.source):
+                suppress_credential_source(provider, entry.source)
+            for target in targets:
+                index = next((i for i, e in enumerate(pool.entries(), 1) if e.id == target), None)
+                if index is None:
+                    return 'conflict'
+                removed = pool.remove_index(index)
+                if not removed or removed.id != target:
+                    return 'conflict'
+        if any(r.get('id') in targets for r in read_credential_pool(provider)):
+            return 'conflict'
+        keep = [p for p in parks if p.get('_provider') != provider or p.get('id') not in targets]
+        if len(keep) != len(parks):
+            core._write_parked(keep)
+        held = _json(held_path, 1 << 20)
+        keys = {f'{provider}:{target}' for target in targets}
+        if keys.intersection(held):
+            _write_json(held_path, {k: v for k, v in held.items() if k not in keys})
+        core._log(provider, 'remove', 'Removed a shared account from Agent Model.')
+    return None
 
 
 def park(api, provider, entry_id, held_path):

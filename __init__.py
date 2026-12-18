@@ -1,13 +1,17 @@
-"""Agent Model (agent-model): model rules for Hermes agents (bots / profiles).
-
-The feature lives in two halves that Hermes loads on its own:
-  dashboard/plugin_api.py   backend routes under /api/plugins/agent-model/ (rules, assignment, checks)
-  desktop/plugin.js         the "Agent Model" page in Hermes Desktop
-  dashboard/dist/index.js   the same page as a tab in the web dashboard (`hermes dashboard`)
-
-The agent half registers nothing: no tools, hooks or skills.
-"""
+"""Agent Model: keep native shared-pool priority ready for the next model selection."""
+import logging
 
 
-def register(ctx) -> None:  # noqa: D401 - required entry point
-    return None
+def prepare_accounts(*, model=None, **_):
+    # Observer only: never consume a message, alter a prompt, or hold a running turn.
+    try:
+        from .dashboard.account_pool import prioritize_shared
+        prioritize_shared(model)
+    except (Exception, SystemExit) as exc:
+        logging.getLogger(__name__).debug('Account priority unchanged (%s)', type(exc).__name__)
+
+
+def register(ctx):
+    ctx.register_hook('on_session_open', prepare_accounts)
+    ctx.register_hook('post_gateway_admission', prepare_accounts)
+    ctx.register_hook('on_session_start', prepare_accounts)
