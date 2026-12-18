@@ -106,7 +106,8 @@ class PoolApiTests(unittest.TestCase):
         ctx = SimpleNamespace(register_hook=lambda name, fn: hooks.update({name: fn}))
         original = CredentialPool._available_entries
         plugin.register(ctx)
-        self.assertEqual(set(hooks), {'on_session_open', 'on_session_start', 'post_gateway_admission'})
+        self.assertEqual(set(hooks), {'on_session_open', 'on_session_start', 'post_gateway_admission',
+                                      'transform_api_error_classification'})
         self.assertIs(CredentialPool._available_entries, original)
         self._install_companion()
         self.home.joinpath('config.yaml').write_text(
@@ -322,6 +323,166 @@ class PoolApiTests(unittest.TestCase):
             db.execute('DELETE FROM session_turn_leases')
         self.assertEqual(self.client.get('/activity').json()['running'], [])
         self.assertFalse(any(a['bots'] for a in inventory().values()))
+
+    def test_claude_borrowed_usage_and_rotation(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import remember_account_usage, _identity_id_for
+        from agent.credential_pool import PooledCredential
+        from agent.credential_persistence import fingerprint_secret_value
+        from hermes_constants import get_hermes_home
+        worker = self.home / 'profiles' / 'worker'
+        worker.mkdir(parents=True)
+        (worker / 'config.yaml').write_text('model: {provider: anthropic}', encoding='utf-8')
+        entry = PooledCredential('anthropic', 'seat', 'Seat', 'oauth', 0, 'claude_code', 'synthetic-claude')
+        auth.write_credential_pool('anthropic', [{'id': 'seat', 'label': 'Seat', 'auth_type': 'oauth',
+            'source': 'claude_code', 'secret_fingerprint': fingerprint_secret_value(entry.access_token)}])
+        now = datetime.now(timezone.utc)
+        windows = (AccountUsageWindow('Current week', 21, now + timedelta(days=3)),
+                   AccountUsageWindow('Current session', 35, now + timedelta(hours=2)))
+        remember_account_usage('anthropic', AccountUsageSnapshot('anthropic', 'test', now, windows=windows),
+                               identity_id=_identity_id_for('anthropic', entry))
+        def snapshot():
+            return [entry] if Path(get_hermes_home()).resolve() == worker.resolve() else []
+        previous = auth.read_credential_pool('anthropic')
+        with (patch('agent.allowance.anthropic.anthropic_usage_rows', side_effect=snapshot),
+              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh):
+            res = self.client.get('/account-pool')
+            self.assertNotIn('synthetic-claude', res.text)
+            row = res.json()['accounts'][0]
+            self.assertTrue(row['weekly'])
+            self.assertEqual((row['weekly']['remaining'], row['session']['remaining']), (79, 65))
+            self.assertTrue(row['in_rotation'])
+            self.assertEqual(len(refresh.call_args.args[0]), 1)
+            refresh.reset_mock()
+            entry.access_token = 'different-grant'
+            row = self.client.get('/account-pool').json()['accounts'][0]
+            self.assertIsNone(row['session'])
+            self.assertFalse(row['in_rotation'])
+            refresh.assert_not_called()
+        self.assertEqual(auth.read_credential_pool('anthropic'), previous)
+
+    def test_claude_worker_only_login_visible_once_and_distinct_from_shared_accounts(self):
+        from agent.credential_pool import PooledCredential
+        from hermes_constants import get_hermes_home
+        for name in ('worker', 'second'):
+            profile = self.home / 'profiles' / name
+            profile.mkdir(parents=True)
+            (profile / 'config.yaml').write_text('model: {provider: anthropic}', encoding='utf-8')
+            with closing(sqlite3.connect(profile / 'state.db')) as db, db:
+                db.executescript("""
+                    CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL);
+                    CREATE TABLE sessions(id TEXT, parent_session_id TEXT, end_reason TEXT, billing_provider TEXT,
+                                          model TEXT, started_at REAL, last_activity_at REAL);
+                    INSERT INTO sessions VALUES ('active', NULL, NULL, 'anthropic', 'claude-live', 1, 1);
+                """)
+                db.execute("INSERT INTO session_turn_leases VALUES ('active', ?)", (time.time()+60,))
+        def detached():
+            profile = Path(get_hermes_home()).name
+            if profile not in ('worker', 'second'):
+                return []
+            return [PooledCredential('anthropic', profile, 'Claude Code', 'oauth', 0, 'claude_code', 'fixture-reference')]
+        with (patch('agent.allowance.anthropic.anthropic_usage_rows', side_effect=detached),
+              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh):
+            response = self.client.get('/account-pool')
+            self.assertEqual(len(response.json()['accounts']), 1)
+            row = response.json()['accounts'][0]
+            self.assertEqual(row['status'], 'Active')
+            self.assertTrue(row['read_only'])
+            renamed = self.client.post('/account-pool/alias', json={'provider': 'anthropic', 'id': row['id'], 'alias': 'Studio'})
+            self.assertEqual(renamed.status_code, 200)
+            self.assertEqual(self.client.get('/account-pool').json()['accounts'][0]['alias'], 'Studio')
+            self.assertTrue(row['in_rotation'])
+            self.assertEqual({b['name'] for b in row['bots']}, {'worker', 'second'})
+            self.assertEqual({r['id'] for r in self.client.get('/activity').json()['assignments']}, {row['id']})
+            self.assertEqual(len(refresh.call_args.args[0]), 1)
+            self.assertNotIn('fixture-reference', response.text)
+        self.assertFalse(auth.read_credential_pool('anthropic'))
+
+    def test_quota_hook_rotates_before_fallback_on_native_pool(self):
+        from types import SimpleNamespace
+        from agent.credential_pool import load_pool
+        from agent.agent_runtime_helpers import recover_with_credential_pool
+        from agent.error_classifier import classify_api_error, FailoverReason
+        from agent.turn_api_error import recover_with_pool_unless_declined
+        spec = importlib.util.spec_from_file_location('agent_model_quota_test', PATH.parents[1] / '__init__.py')
+        assert spec is not None and spec.loader is not None
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        hooks = {}
+        plugin.register(SimpleNamespace(register_hook=lambda name, fn: hooks.update({name: fn})))
+        provider = 'openai-codex'
+        model = 'primary-test'
+        auth.write_credential_pool(provider, [
+            {'id': name, 'source': 'manual', 'auth_type': 'oauth', 'priority': i,
+             'access_token': 'fixture-' + name, 'model_cooldowns': {model: time.time()+600} if i == 1 else {}}
+            for i, name in enumerate(['spent', 'limited', 'other'])])
+        pool = load_pool(provider)
+        first = pool.select(model=model)
+        assert first is not None
+        self.assertEqual(first.id, 'spent')
+        changes = []
+        agent = SimpleNamespace(provider=provider, model=model, _credential_pool=pool,
+                                _credential_pool_entry_id=first.id, api_key=first.runtime_api_key,
+                                base_url=first.runtime_base_url, _swap_credential=lambda e: changes.append(e.id))
+        agent._recover_with_credential_pool = lambda **kw: recover_with_credential_pool(agent, **kw)
+        class Limit(Exception):
+            status_code = 429
+            body = {'error': {'type': 'usage_limit_reached', 'message': 'Plan limit reached'}}
+        def dispatch(name, **kwargs):
+            if name != 'transform_api_error_classification' or name not in hooks:
+                return []
+            return [hooks[name](**kwargs)]
+        with patch('hermes_cli.plugins.invoke_hook', side_effect=dispatch):
+            verdict = classify_api_error(Limit('Rate limit exceeded'), provider=provider, model=model)
+        self.assertEqual(verdict.reason, FailoverReason.billing)
+        recovered, _ = recover_with_pool_unless_declined(agent, verdict, False, status_code=429,
+                                                         error_context={'reset_at': time.time()+3600})
+        self.assertTrue(recovered)
+        self.assertEqual(changes, ['other'])
+        self.assertEqual(agent.model, model)
+        fallback = pool.choose(model='fallback-test')
+        assert fallback is not None
+        self.assertNotEqual(fallback.id, 'spent')
+        classify = hooks['transform_api_error_classification']
+        headers = {'anthropic-ratelimit-unified-representative-claim': 'five_hour',
+                   'anthropic-ratelimit-unified-status': 'rejected'}
+        rejected = SimpleNamespace(response=SimpleNamespace(headers=headers))
+        self.assertEqual(classify(provider='anthropic', status_code=429, error=rejected)['reason'], 'billing')
+        headers['anthropic-ratelimit-unified-representative-claim'] = 'seven_day_opus'
+        self.assertIsNone(classify(provider='anthropic', status_code=429, error=rejected,
+                                   error_code='usage_limit_reached'))
+        for kwargs in (dict(provider='openrouter', status_code=429, error_code='usage_limit_reached'),
+                       dict(provider='anthropic', status_code=429, error_code='rate_limit_error'),
+                       dict(provider='openai-codex', status_code=400, error_code='model_not_found'),
+                       dict(provider='openai-codex', status_code=503, error_code='overloaded')):
+            self.assertIsNone(classify(**kwargs))
+
+    def test_same_agent_concurrent_leases_are_not_collapsed(self):
+        now = time.time()
+        auth.write_credential_pool('openrouter', [{'id': 'single', 'source': 'manual', 'access_token': 'fixture'}])
+        turns = [('default', {sid}, {'provider': 'openrouter', 'model': 'primary'}) for sid in ('a', 'b')]
+        result = self.api.account_pool.live_assignments(self.home, {'default': self.home}, turns, now)
+        self.assertEqual([r['id'] for r in result], ['single', 'single'])
+
+    @unittest.skipUnless(os.environ.get('ACCOUNT_POOL_TEST_PLUGIN'), 'optional real companion integration test')
+    def test_park_capability_independent_of_signin_and_timer(self):
+        self._install_companion()
+        auth.write_credential_pool('openrouter', [
+            {'id': key, 'label': key, 'source': 'manual', 'auth_type': 'api_key', 'access_token': 'fixture-' + key}
+            for key in ('one', 'two')])
+        module = self.api._pool_backend()
+        with patch.object(module, '_signin_methods', None), patch.object(module, '_timer', None):
+            listing = self.client.get('/account-pool').json()
+            self.assertTrue(listing.get('can_park'))
+            self.assertEqual(listing['signin'], [])
+            for park in (True, False):
+                response = self.client.post('/account-pool/park', json={'provider': 'openrouter', 'id': 'one', 'parked': park})
+                self.assertEqual(response.status_code, 200, response.text)
+                rows = self.client.get('/account-pool').json()['accounts']
+                row = next(r for r in rows if r['id'] == 'one')
+                self.assertEqual(row['status'] == 'Parked', park)
+                self.assertEqual(row['in_rotation'], not park)
 
     def test_running_turn_is_joined_by_exact_pool_entry_id_and_model(self):
         import json

@@ -638,6 +638,61 @@ test('account assignments follow the same poll as running agents, even without t
   assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 1)
 })
 
+test('rotation counts all logins, including hidden ones, but excludes holds and limits', async t => {
+  const backend = makeBackend()
+  backend.accounts = () => ({ management: true, accounts: ['Available', 'Active', 'Parked', 'Rate-Limited', 'Available'].map((status, i) =>
+    ({ id: String(i), label: 'Seat ' + i, status, provider: 'anthropic', bots: [], in_rotation: i < 2 })) })
+  const page = await mount(t, backend)
+  const header = page.querySelector('.bm-pool h2')
+  assert.match(header.textContent, /Account Pool \(2\/5\)/)
+  await act(async () => page.querySelector('[aria-label="Hide Seat 0"]').click())
+  assert.match(header.textContent, /Account Pool \(2\/5\)/)
+})
+
+test('running accounts keep simultaneous turns and show missing and hidden assignments', async t => {
+  const backend = makeBackend()
+  const item = { id: 'a', name: 'alpha', model: 'primary', provider: 'anthropic' }
+  backend.activity = () => ({ running: ['alpha', 'beta', 'default'], current: { beta: { model: 'live-fallback' } }, assignments: [item, { ...item }] })
+  backend.accounts = () => ({ management: true, accounts: [{ id: 'a', provider: 'anthropic', label: 'Work', status: 'Available', bots: [] }] })
+  const page = await mount(t, backend)
+  const pool = page.querySelector('.bm-pool')
+  assert.match(pool.querySelector('.bm-pool-bots').textContent, /primary ×2/)
+  assert.match(pool.textContent, /live-fallback/)
+  assert.match(pool.textContent, /Waiting for model/)
+  await act(async () => pool.querySelector('[aria-label="Hide Work"]').click())
+  assert.match(pool.textContent, /Hidden account.*Alpha Bot.*primary ×2/s)
+  assert.ok(!pool.querySelector('.bm-pool-row'))
+})
+
+test('parking is independent of sign-in support and explains profile restrictions', async t => {
+  const backend = makeBackend()
+  let parks = 0
+  let allowed = true
+  backend.accounts = () => ({ management: false, can_park: allowed, management_note: allowed ? '' : 'Switch Hermes to the default profile to manage shared accounts.',
+    accounts: [{ id: 'one', label: 'Work', provider: 'openrouter', status: 'Available', bots: [] }] })
+  backend.park = () => { parks++; allowed = false; return { ok: true } }
+  const page = await mount(t, backend)
+  const button = () => page.querySelector('[aria-label="Park Work"]')
+  assert.equal(button().disabled, false)
+  await act(async () => button().click())
+  await waitFor(() => parks === 1, 'parked')
+  await act(async () => button().click())
+  assert.match(page.querySelector('.bm-pool').textContent, /default profile/)
+  assert.equal(parks, 1)
+})
+
+test('externally managed Claude login can display quota without offering a pool mutation', async t => {
+  const backend = makeBackend()
+  backend.accounts = () => ({ management: true, can_park: true, accounts: [{ id: 'external', provider: 'anthropic',
+    label: 'Claude Code', read_only: true, in_rotation: true, status: 'Available', bots: [], session: { remaining: 34 } }] })
+  const page = await mount(t, backend)
+  const row = page.querySelector('.bm-pool-row')
+  assert.match(row.textContent, /34%/)
+  assert.match(row.textContent, /External/)
+  assert.ok(!row.querySelector('[aria-label="Park Claude Code"]'))
+  assert.ok(!row.querySelector('[aria-label="Delete Claude Code"]'))
+})
+
 test('account pool is below the board and park/unpark updates without changing rules', async t => {
   const backend = makeBackend()
   let parked = false
@@ -710,9 +765,15 @@ test('account tokens use the same units as agent cards and distinguish zero from
     { provider: 'openrouter', id: 'c', label: 'New', bots: [], tokens: null }
   ] })
   const page = await mount(t, backend)
+  assert.ok(!page.querySelector('.bm-pool-tokens'))
+  const toggle = page.querySelector('[aria-label="Token usage"]')
+  await act(async () => toggle.click())
+  assert.ok(page.querySelector('.bm-chip-usage'))
   const stats = [...page.querySelectorAll('.bm-pool-tokens')]
-  assert.deepEqual(stats.map(el => [...el.children].map(c => c.textContent)),
-    [['24h 84.2k', '7d 1.3m'], ['24h 0', '7d 2.3b'], ['24h —', '7d —']])
+  assert.deepEqual(stats.map(el => el.textContent), ['84.2k | 1.3m', '0 | 2.3b', '— | —'])
+  assert.match(stats[0].title, /24 hours.*7 days/)
+  await act(async () => toggle.click())
+  assert.equal(page.querySelector('.bm-pool-tokens, .bm-chip-usage'), null)
   assert.ok(stats[0].title.includes((84210).toLocaleString()))
   assert.ok(stats[0].title.includes((1320865).toLocaleString()))
 })

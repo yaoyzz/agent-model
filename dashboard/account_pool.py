@@ -36,7 +36,7 @@ def home_scope(home):
         reset_hermes_home_override(token)
 
 
-_API = ('signin_start', 'signin_step', 'signin_cancel', '_signin_methods', '_exclusive', '_timer')
+_SIGNIN = ('signin_start', 'signin_step', 'signin_cancel', '_signin_methods')
 _CORE = ('_pool', '_read_parked', '_write_parked', '_hold', '_hold_until', '_park_mark', '_log')
 
 
@@ -93,10 +93,16 @@ def companion(root):
                 sys.modules.pop(name, None)
                 return None
     core = getattr(mod, 'core', None)
-    if not all(callable(getattr(mod, a, None)) for a in _API) or not isinstance(getattr(mod, '_FLOWS', None), dict) \
+    if not callable(getattr(mod, '_exclusive', None)) \
             or not all(callable(getattr(core, a, None)) for a in _CORE):
         return None
     return mod
+
+
+def supports_signin(api):
+    # OAuth and the scheduler are independent of the companion's park lock.
+    return (isinstance(getattr(api, '_FLOWS', None), dict)
+            and all(callable(getattr(api, attr, None)) for attr in _SIGNIN))
 
 
 def management_block(root):
@@ -186,7 +192,7 @@ def _pool_ids(home, provider):
         return set()
 
 
-def live_assignments(root, homes, turns, now):
+def live_assignments(root, homes, turns, now, claude=None):
     """Prefer a recent tracker match. Never guess from priority or model alone."""
     records = _json(root / 'account-pool-sessions.json', 8 << 20).get('sessions')
     latest = {}
@@ -209,7 +215,8 @@ def live_assignments(root, homes, turns, now):
             pool_ids[home, provider] = _pool_ids(home, provider)
         return pool_ids[home, provider]
 
-    assigned = {}
+    claude = claude or ClaudeLogins(root)
+    assigned = []
     for name, sessions, route in turns:
         record = max((latest[name, sid] for sid in sessions if (name, sid) in latest),
                      key=lambda r: r['last_seen'], default={})
@@ -232,11 +239,14 @@ def live_assignments(root, homes, turns, now):
                 if len(effective) == 1 and effective <= shared:
                     entry_id = next(iter(effective))
                     inferred = True
-        key = (name, provider, entry_id, model)
-        if key not in assigned or not inferred:
-            assigned[key] = {'name': name, 'provider': provider, 'id': entry_id,
-                             'model': model[:256], 'inferred': inferred}
-    return list(assigned.values())
+            if provider == 'anthropic' and not shared:
+                candidates = claude.view(homes[name])
+                if len(candidates) == 1 and claude.borrowed(candidates[0]):
+                    entry_id, inferred = claude.reference, True
+        # One result per lease, even if parallel workers share every visible field.
+        assigned.append({'name': name, 'provider': provider, 'id': entry_id,
+                         'model': model[:256], 'inferred': inferred})
+    return assigned
 
 
 def _quota_for_entry(entry, now, requests, *, model=None):
@@ -424,7 +434,57 @@ def _account_tokens(root, now):
     return totals
 
 
-def inventory(root, live, api, block=None):
+class ClaudeLogins:
+    """Per-request, detached views. Never seed a pool or export a borrowed secret.
+
+    Claude Code is a machine login. The root can have only its fingerprint or
+    no row at all when only workers use Anthropic. Hermes' allowance reader
+    enforces configuration, adoption and suppression for each home.
+    """
+    reference = 'claude-code-borrowed'
+
+    def __init__(self, root):
+        self.root = root
+        self._views = {}
+
+    def view(self, home):
+        if home not in self._views:
+            try:
+                from agent.allowance.anthropic import anthropic_usage_rows
+                with home_scope(home):
+                    self._views[home] = anthropic_usage_rows()
+            except (OSError, ValueError, RuntimeError, ImportError):
+                self._views[home] = []
+        return self._views[home]
+
+    @staticmethod
+    def borrowed(entry):
+        return (entry.provider == 'anthropic' and entry.source == 'claude_code'
+                and entry.auth_type == 'oauth' and entry.last_status != 'dead'
+                and bool(entry.runtime_api_key) and (not entry.runtime_base_url or
+                entry.runtime_base_url.rstrip('/') in ('https://api.anthropic.com', 'https://api.anthropic.com/v1')))
+
+    def detached(self, homes):
+        for home in homes:
+            for candidate in self.view(home):
+                if self.borrowed(candidate):
+                    return replace(candidate, id=self.reference)
+        return None
+
+    def hydrate(self, entry, raw, homes):
+        if (entry.provider != 'anthropic' or entry.source != 'claude_code' or entry.runtime_api_key
+                or entry.last_status == 'dead' or not raw.get('secret_fingerprint')):
+            return entry
+        from agent.credential_persistence import fingerprint_secret_value
+        for home in homes:
+            for candidate in self.view(home):
+                if (candidate.id == entry.id and self.borrowed(candidate)
+                        and fingerprint_secret_value(candidate.runtime_api_key) == raw['secret_fingerprint']):
+                    return replace(entry, access_token=candidate.runtime_api_key)
+        return entry
+
+
+def inventory(root, live, api, block=None, *, homes=(), claude=None):
     from agent.credential_pool import PooledCredential, _exhausted_until
     from hermes_cli.auth import read_credential_pool
 
@@ -445,14 +505,23 @@ def inventory(root, live, api, block=None):
     requests, rows = [], []
     rotation = 'unavailable'
     with home_scope(root):
-        for provider, entries in read_credential_pool().items():
+        claude = claude or ClaudeLogins(root)
+        pools = dict(read_credential_pool())
+        detached = None
+        if not pools.get('anthropic'):
+            detached = claude.detached(homes or (root,))
+            if detached:
+                pools['anthropic'] = [{'id': claude.reference}]
+        for provider, entries in pools.items():
             if not PROVIDER.fullmatch(provider) or not isinstance(entries, list):
                 continue
             for raw in entries:
                 if not isinstance(raw, dict) or not ENTRY_ID.fullmatch(str(raw.get('id', ''))):
                     continue
-                entry = PooledCredential.from_dict(provider, raw)
+                borrowed = provider == 'anthropic' and detached is not None
+                entry = detached if borrowed else PooledCredential.from_dict(provider, raw)
                 try:
+                    entry = claude.hydrate(entry, raw, homes or (root,))
                     weekly, session, fetched, quota_limit = _quota_for_entry(entry, now, requests)
                 except (ImportError, ValueError, TypeError, OSError):
                     weekly, session, fetched, quota_limit = None, None, None, False
@@ -479,6 +548,8 @@ def inventory(root, live, api, block=None):
                     label = entry.id
                 rows.append({'id': entry.id, 'provider': provider, 'label': label[:128],
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
+                             'read_only': borrowed,
+                             'in_rotation': status in ('Available', 'Active') and bool((entry.runtime_api_key or '').strip()),
                              'status': status, 'reason': reason, 'weekly': weekly, 'session': session,
                              'cooldown_until': until if status == 'Rate-Limited' and until and until > now else None,
                              'usage_at': fetched, 'bots': bots, 'tokens': usage})
@@ -493,8 +564,9 @@ def inventory(root, live, api, block=None):
                 rotation = 'unknown'
     managed = api is not None and block is None
     return {'accounts': rank_accounts(rows, now), 'rotation': rotation, 'management': managed,
-            'management_note': None if managed else block if api is not None else None,
-            'signin': signin_options(api) if managed else []}
+            'can_park': managed,
+            'management_note': None if managed else block or 'Enable Account Pool 4.x in the default profile and refresh.',
+            'signin': signin_options(api) if managed and supports_signin(api) else []}
 
 
 # ---- park / unpark -------------------------------------------------------------------------------

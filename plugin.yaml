@@ -8,5 +8,5 @@ requires_hermes: ">=1.0.0"
 tags: [models, agents, bots, profiles, desktop, dashboard, fallback]
 homepage: https://github.com/yaoyzz/agent-model
 provides_tools: []
-provides_hooks: [on_session_open, post_gateway_admission, on_session_start]
+provides_hooks: [on_session_open, post_gateway_admission, on_session_start, transform_api_error_classification]
 requires_env: []

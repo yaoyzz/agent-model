@@ -714,8 +714,9 @@ def _profile_turns(home, now):
     return chains, routes
 
 
-def _activity_snapshot():
-    homes, _ = _profile_homes()
+def _activity_snapshot(homes=None, claude=None):
+    if homes is None:
+        homes, _ = _profile_homes()
     now = time.time()
     query = """SELECT 1 FROM session_turn_leases
                WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer') LIMIT 1"""
@@ -728,7 +729,7 @@ def _activity_snapshot():
         turns.extend((name, sessions, routes.get(root, {})) for root, sessions in chains.items())
     result = {'running': running, 'current': current}
     if turns:
-        result['assignments'] = account_pool.live_assignments(_hermes_root(), homes, turns, now)
+        result['assignments'] = account_pool.live_assignments(_hermes_root(), homes, turns, now, claude)
     return result
 
 
@@ -738,7 +739,7 @@ def get_activity():
     return _activity_snapshot()
 
 
-def _pool_backend(*, required=False):
+def _pool_backend(*, required=False, signin=False):
     """The admitted account-pool companion; with ``required``, also a request allowed to manage the
     shared root pool (root home + root secret scope)."""
     root = _hermes_root()
@@ -749,6 +750,8 @@ def _pool_backend(*, required=False):
     if required:
         if api is None:
             raise HTTPException(503, 'Enable the Hermes account-pool plugin (4.x) to manage accounts.')
+        if signin and not account_pool.supports_signin(api):
+            raise HTTPException(503, 'The Account Pool sign-in API is unavailable.')
         block = account_pool.management_block(root)
         if block:
             raise HTTPException(409, block)
@@ -797,8 +800,13 @@ def set_account_alias(body: dict = Body(...)):
         raise HTTPException(400, 'Choose an account and a single-line alias of up to 64 characters.')
     try:
         from hermes_cli.auth import read_credential_pool
-        with account_pool.home_scope(_hermes_root()):
-            if not any(r.get('id') == entry_id for r in read_credential_pool(provider) if isinstance(r, dict)):
+        root = _hermes_root()
+        with account_pool.home_scope(root):
+            rows = read_credential_pool(provider)
+            found = any(r.get('id') == entry_id for r in rows if isinstance(r, dict))
+            if not rows and provider == 'anthropic' and entry_id == account_pool.ClaudeLogins.reference:
+                found = account_pool.ClaudeLogins(root).detached(_profile_homes()[0].values()) is not None
+            if not found:
                 raise HTTPException(404, 'Account no longer exists.')
         _save_alias(provider, entry_id, alias.strip())
     except (OSError, ValueError):
@@ -808,17 +816,19 @@ def set_account_alias(body: dict = Body(...)):
 
 @router.get('/account-pool')
 def get_account_pool():
-    live = _activity_snapshot().get('assignments', [])
+    homes, _ = _profile_homes()
     root = _hermes_root()
+    claude = account_pool.ClaudeLogins(root)
+    live = _activity_snapshot(homes, claude).get('assignments', [])
     try:
         api = _pool_backend()
         block = account_pool.management_block(root) if api is not None else None
-        if api is not None and block is None:
+        if api is not None and block is None and account_pool.supports_signin(api):
             try:
                 account_pool.reconcile_signins(api, root, _pool_files()[1])
             except (Exception, SystemExit):
                 log.warning('agent-model: could not reconcile abandoned sign-ins')
-        result = account_pool.inventory(root, live, api, block)
+        result = account_pool.inventory(root, live, api, block, homes=homes.values(), claude=claude)
         try:
             aliases = _aliases()
         except (OSError, ValueError):
@@ -890,7 +900,7 @@ def set_account_parked(body: dict = Body(...)):
 
 @router.post('/account-pool/signin/start')
 def start_account_signin(body: dict = Body(...)):
-    api = _pool_backend(required=True)
+    api = _pool_backend(required=True, signin=True)
     provider, method, label = (body.get(k) for k in ('provider', 'method', 'label'))
     options = account_pool.signin_options(api)
     if not any(provider == o['provider'] and method in o['methods'] for o in options):
@@ -937,7 +947,7 @@ def step_account_signin(body: dict = Body(...)):
     # don't accept callback URLs or forward arbitrary input to the relay.
     if not isinstance(code, str) or (code and not re.fullmatch(r'[\w.%~+/-]{1,1000}#[\w.%~+/-]{1,512}', code)):
         raise HTTPException(400, 'Enter the authorization code shown by the provider.')
-    api = _pool_backend(required=True)
+    api = _pool_backend(required=True, signin=True)
     try:
         result = account_pool.signin_step(api, _hermes_root(), _pool_files()[1], fid, code)
     except (Exception, SystemExit):
@@ -952,7 +962,7 @@ def step_account_signin(body: dict = Body(...)):
 @router.post('/account-pool/signin/cancel')
 def cancel_account_signin(body: dict = Body(...)):
     fid = _signin_flow(body)
-    api = _pool_backend(required=True)
+    api = _pool_backend(required=True, signin=True)
     try:
         account_pool.signin_cancel(api, _hermes_root(), _pool_files()[1], fid)
     except (Exception, SystemExit):

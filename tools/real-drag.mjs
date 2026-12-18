@@ -140,6 +140,31 @@ try {
   await send('Emulation.clearDeviceMetricsOverride')
   await sleep(100)
 
+  const poolState = () => evaluate(`(() => ({
+    count: document.querySelector('.bm-pool h2').textContent,
+    usage: document.querySelector('.bm-pool-tokens')?.textContent,
+    agents: !!document.querySelector('.bm-chip-usage'),
+    parked: !!document.querySelector('[aria-label="Unpark Personal"]')
+  }))()`)
+  const initial = await poolState()
+  if (!initial.count.includes('(2/2)') || initial.usage || initial.agents) throw new Error(JSON.stringify(initial))
+  await evaluate(`document.querySelector('.bm-usage').click()`)
+  await sleep(400)
+  const shown = await poolState()
+  if (!shown.agents || !shown.usage?.includes(' | ') || /24h|7d/.test(shown.usage)) throw new Error(JSON.stringify(shown))
+  await evaluate(`document.querySelector('.bm-usage').click()`)
+  for (const action of ['Park', 'Unpark']) {
+    const pos = await center(`document.querySelector('[aria-label="${action} Personal"]')`)
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', { type, ...pos, button: 'left', clickCount: 1 })
+    }
+    await sleep(600)
+    const state = await poolState()
+    if (state.parked !== (action === 'Park') || state.usage || state.agents ||
+        !state.count.includes(action === 'Park' ? '(1/2)' : '(2/2)')) throw new Error(action + ': ' + JSON.stringify(state))
+  }
+  console.log('PASS shared token toggle, real Park/Unpark clicks and rotation count on preview accounts')
+
   const unassigned = "document.querySelector('section[aria-label=\"Unassigned bots\"]')"
   const railWidth = await evaluate(`${unassigned}.getBoundingClientRect().width`)
   if (railWidth > 46) throw new Error('Unassigned should start minimized')

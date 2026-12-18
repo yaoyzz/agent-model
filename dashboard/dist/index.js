@@ -1368,7 +1368,7 @@ SOFTWARE.
       const week = tokenCount(tokens?.last_7_days)
       const detail = 'Tracked tokens · Last 24 hours: ' + day.exact + ' · Last 7 days: ' + week.exact
       return h('small', { className: 'bm-pool-tokens bm-muted', title: detail, role: 'group', 'aria-label': detail },
-        h('span', null, '24h ', h('strong', null, day.short)), h('span', null, '7d ', h('strong', null, week.short)))
+        h('strong', null, day.short), ' | ', h('strong', null, week.short))
     }
 
     // The five-second activity poll already re-renders the board. No per-row timer.
@@ -1416,7 +1416,7 @@ SOFTWARE.
         error ? h('p', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null))
     }
 
-    function AccountPool({ bots, assignments }) {
+    function AccountPool({ bots, activity, showUsage }) {
       const [hidden, setHidden] = useState(() => {
         const keys = readPreference('hiddenAccounts', [])
         return new Set(Array.isArray(keys) ? keys : [])
@@ -1487,22 +1487,40 @@ SOFTWARE.
       }, [load])
       const count = data?.accounts.filter(row => hidden.has(accountKey(row))).length
       const identities = new Map(bots.map(b => [b.name, b.bot_title || b.display_name || b.name]))
+      const { assignments } = activity
       const active = new Map()
+      const hiddenTurns = []
       const unconfirmed = []
       const known = new Set(data?.accounts.map(accountKey))
       for (const item of assignments || []) {
         const key = accountKey(item)
         if (!item.id || !known.has(key)) unconfirmed.push(item)
+        else if (hidden.has(key) && !reveal) hiddenTurns.push(item)
         else {
           if (!active.has(key)) active.set(key, [])
           active.get(key).push(item)
         }
       }
-      const runningBot = b => h('small', { key: JSON.stringify([b.name, b.provider, b.model, b.id]) },
-        (identities.get(b.name) || b.name) + ' · ' + b.model,
-        b.inferred ? h('span', { className: 'bm-muted', title: 'Only one account in this agent’s provider pool; not confirmed by the tracker.' }, ' (inferred)') : null)
+      const seen = new Set((assignments ?? data?.accounts.flatMap(row => row.bots || []) ?? []).map(a => a.name))
+      for (const name of activity.running) {
+        if (!seen.has(name)) unconfirmed.push({ name, model: activity.current[name]?.model })
+      }
+      function runningBots(items) {
+        const groups = new Map()
+        for (const b of items) {
+          const key = JSON.stringify([b.name, b.provider, b.model, b.id, !!b.inferred])
+          if (!groups.has(key)) groups.set(key, { ...b, count: 0 })
+          groups.get(key).count++
+        }
+        return [...groups].map(([key, b]) => h('small', { key },
+          (identities.get(b.name) || b.name) + ' · ' + (b.model || 'Waiting for model'),
+          b.count > 1 ? ' ×' + b.count : null,
+          b.inferred ? h('span', { className: 'bm-muted', title: 'Only one account in this agent’s provider pool; not confirmed by the tracker.' }, ' (inferred)') : null))
+      }
+      const rotating = data?.accounts.filter(row => row.in_rotation ?? ['Active', 'Available'].includes(row.status)).length
       return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Pool' },
-        h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Pool'),
+        h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Pool',
+          data ? h('span', { className: 'bm-muted', title: 'In rotation / total logins' }, ` (${rotating}/${data.accounts.length})`) : null),
           h('div', { className: 'bm-card-tools' },
             count ? h(Btn, { variant: 'ghost', 'aria-label': 'Show hidden accounts', 'aria-pressed': reveal,
               onClick: () => setReveal(!reveal) }, (reveal ? 'Hide' : 'Show') + ' hidden (' + count + ')') : null,
@@ -1521,6 +1539,8 @@ SOFTWARE.
               const name = row.alias || row.label
               const eye = (masked ? 'Show ' : 'Hide ') + name
               const action = row.status === 'Parked' ? 'Unpark' : 'Park'
+              const parkNote = row.read_only ? 'This login is supplied by Claude Code, not managed by the shared pool.'
+                : (data.can_park ?? data.management) ? '' : data.management_note || 'Enable Account Pool 4.x in the default profile and refresh.'
               return h('li', { className: 'bm-pool-row', key },
                 h('div', { className: 'bm-pool-identity' }, h(ProviderMark, { provider: row.provider }),
                   h('button', { type: 'button', className: 'bm-pool-name', disabled: busy, 'aria-label': 'Rename ' + name,
@@ -1529,24 +1549,27 @@ SOFTWARE.
                     h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                       h('path', { d: 'M4 16L16 4a3 3 0 0 1 4 4L8 20l-5 1zM14 6l4 4' }))),
                   h('span', { className: 'bm-pool-status', 'data-status': status }, status),
-                  h(AccountTokens, { tokens: row.tokens }),
+                  showUsage ? h(AccountTokens, { tokens: row.tokens }) : null,
                   row.reason || row.cooldown_until ? h('small', { className: 'bm-muted' }, row.reason || ('Retry after ' + resetText(row.cooldown_until))) : null),
                 h(AccountQuota, { quota: row.session }), h(AccountQuota, { weekly: true, quota: row.weekly }),
-                h('div', { className: 'bm-pool-bots' }, running.map(runningBot)),
+                h('div', { className: 'bm-pool-bots' }, runningBots(running)),
                 h('div', { className: 'bm-pool-actions' },
-                  h(Btn, { disabled: !data.management || busy, title: data.management_note || action,
-                    onClick: () => change(row), 'aria-label': action + ' ' + name }, action),
+                  row.read_only ? h('small', { className: 'bm-muted', title: parkNote }, 'External')
+                    : h(Btn, { disabled: busy, title: parkNote || action, className: 'bm-park',
+                    onClick: () => parkNote ? setError(parkNote) : change(row), 'aria-label': action + ' ' + name }, action),
                   h(Btn, { variant: 'ghost', title: eye, 'aria-label': eye, onClick: () => toggleHidden(key) },
                     h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                       h('path', { d: 'M2 12Q12 -3 22 12Q12 27 2 12Z' }), h('circle', { cx: 12, cy: 12, r: 3 }),
                       masked ? h('path', { d: 'M3 3L21 21' }) : null)),
-                  h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: !data.management || busy,
-                    title: data.management_note || 'Delete account', 'aria-label': 'Delete ' + name, onClick: () => setDeleting(row) },
+                  !row.read_only && h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: !data.management || busy,
+                    title: parkNote || 'Delete account', 'aria-label': 'Delete ' + name, onClick: () => setDeleting(row) },
                     h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                       h('path', { d: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7' })))))
             })),
+        data && hiddenTurns.length ? h('div', { className: 'bm-pool-unconfirmed' },
+          h('small', { className: 'bm-muted' }, 'Hidden account'), runningBots(hiddenTurns)) : null,
         data && unconfirmed.length ? h('div', { className: 'bm-pool-unconfirmed' },
-          h('small', { className: 'bm-muted' }, 'Account unconfirmed'), unconfirmed.map(runningBot)) : null,
+          h('small', { className: 'bm-muted' }, 'Account unconfirmed'), runningBots(unconfirmed)) : null,
         renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
           onSave: alias => change(renaming, 'alias', alias) }) : null,
         deleting ? h(Modal, {
@@ -1829,7 +1852,7 @@ SOFTWARE.
               ', so some actions (like creating a rule by dropping a bot on empty space) fail. Restart the Hermes gateway / dashboard (or quit and reopen Hermes Desktop) to load the update.')
           : null,
         body,
-        state ? h(AccountPool, { bots: state.bots, assignments: activity.assignments }) : null,
+        state ? h(AccountPool, { bots: state.bots, activity, showUsage }) : null,
         editor ? h(RuleEditor, { rule: editor.rule, onSave: saveRule, onClose: () => setEditor(null) }) : null,
         confirm ? h(Modal, {
           title: 'Delete rule \u201C' + confirm.name + '\u201D?',
@@ -2097,13 +2120,13 @@ SOFTWARE.
   .bm-pool-list { display: grid; margin: 0; padding: 0; list-style: none; container-type: inline-size; }
   .bm-pool-row { display: grid; grid-template-columns: minmax(128px, 1.3fr) repeat(2, minmax(110px, .8fr)) minmax(90px, 1fr) auto; align-items: center; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--bm-border); font-size: 12px; }
   .bm-pool-row > div { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 6px; min-width: 0; overflow-wrap: anywhere; }
+  .bm-pool-actions .bm-park:not(:disabled) { color: var(--bm-accent); border-color: color-mix(in srgb, var(--bm-accent) 45%, transparent); }
   .bm-pool-row .bm-pool-actions { flex-wrap: nowrap; gap: 2px; }
   .bm-pool-actions .bm-btn { padding: 3px 6px; min-height: 26px; font-size: 12px; }
   .bm-pool-actions .bm-trash:hover { color: var(--bm-err-c); }
   .bm-pool-row strong { font-weight: 600; }
   .bm-pool-name { display: inline-flex; align-items: center; text-align: left; min-width: 0; max-width: 100%; gap: 4px; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
-  .bm-pool-tokens { display: flex; flex: 0 0 100%; flex-wrap: wrap; column-gap: 12px; font-variant-numeric: tabular-nums; }
-  .bm-pool-tokens span { white-space: nowrap; }
+  .bm-pool-tokens { flex: 0 0 100%; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .bm-pool-tokens strong { color: var(--bm-fg); }
   .bm-pool-name svg { flex: none; color: var(--bm-muted); }
   .bm-pool-name:is(:hover,:focus-visible) strong { text-decoration: underline; }

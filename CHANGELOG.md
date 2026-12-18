@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Show simultaneous turns, hidden-account activity, the rotation count, and worker-only Claude Code usage. The token toggle now covers both account and agent totals.
+- Check parking independently of optional sign-in and timer functions. Explain ownership restrictions and distinguish external logins.
+- Send explicit Codex and Anthropic account limits through Hermes' credential rotation before model fallback.
+
 - Count down to session and weekly resets instead of displaying dates.
 - Synchronize live account and model badges with running agent cards. Distinguish single-account inferences from confirmed tracker matches and show unresolved models separately.
 
