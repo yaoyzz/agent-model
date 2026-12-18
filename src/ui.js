@@ -1326,7 +1326,7 @@ function createAgentModelApp(env) {
           h(Btn, { variant: 'primary', icon: '+', disabled: !data?.signin?.length || busy, onClick: () => setAdd(data.signin) }, 'Add Account'))),
       h('p', { className: 'bm-muted bm-pool-help' }, 'Shared Hermes accounts ranked by weekly quota left per hour until reset, then by session quota when weekly limits aren’t reported. Bot usage is shown only for tracked running turns.'),
       data ? h('p', { className: 'bm-muted bm-pool-help' },
-        !data.management ? 'Enable the Hermes account-pool plugin to manage these accounts.'
+        !data.management ? (data.management_note || 'Enable the Hermes account-pool plugin (4.x) to manage these accounts.')
           : data.rotation === 'scheduled' ? 'Scheduled account-pool balancing is on. Hermes selects credentials within each provider.'
             : 'Hermes failover remains available. Enable the account-pool balance timer for scheduled quota-based rotation.') : null,
       error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,

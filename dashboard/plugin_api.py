@@ -693,13 +693,25 @@ def _current_route(home: Path, now: float) -> Optional[dict]:
 
 
 def _pool_backend(*, required=False):
+    """The admitted account-pool companion; with ``required``, also a request allowed to manage the
+    shared root pool (root home + root secret scope)."""
+    root = _hermes_root()
     try:
-        api = account_pool.companion(_hermes_root())
+        api = account_pool.companion(root)
     except (Exception, SystemExit):
         api = None
-    if api is None and required:
-        raise HTTPException(503, 'Enable the Hermes account-pool plugin (4.x) to manage accounts.')
+    if required:
+        if api is None:
+            raise HTTPException(503, 'Enable the Hermes account-pool plugin (4.x) to manage accounts.')
+        block = account_pool.management_block(root)
+        if block:
+            raise HTTPException(409, block)
     return api
+
+
+def _pool_files():
+    data = _data_dir()
+    return data / 'account-pool-held.json', data / 'account-pool-signin.json'
 
 
 @router.get('/account-pool')
@@ -710,10 +722,25 @@ def get_account_pool():
     for name, home in homes.items():
         for (sid,) in _state_row(home, _LIVE_SESSIONS + ' SELECT id FROM live', now, many=True) or ():
             live[name].add(sid)
+    root = _hermes_root()
     try:
-        return account_pool.inventory(_hermes_root(), live, _pool_backend())
+        api = _pool_backend()
+        block = account_pool.management_block(root) if api is not None else None
+        if api is not None and block is None:
+            try:
+                account_pool.reconcile_signins(api, root, _pool_files()[1])
+            except (Exception, SystemExit):
+                log.warning('agent-model: could not reconcile abandoned sign-ins')
+        return account_pool.inventory(root, live, api, block)
     except (Exception, SystemExit):
         raise HTTPException(503, 'Could not read the Hermes account pool.') from None
+
+
+_PARK_ERRORS = {
+    'missing': (404, 'Account no longer exists.'),
+    'last': (409, 'This is the only usable account for its provider. Add or unpark another account first.'),
+    'not-parked': (409, 'This account is not parked. Refresh and try again.'),
+}
 
 
 @router.post('/account-pool/park')
@@ -724,25 +751,23 @@ def set_account_parked(body: dict = Body(...)):
             or type(parked) is not bool):
         raise HTTPException(400, 'Choose an account and a parking state.')
     api = _pool_backend(required=True)
+    held = _pool_files()[0]
     try:
         from hermes_cli.auth import read_credential_pool
         with account_pool.home_scope(_hermes_root()):
             if not any(r.get('id') == entry_id for r in read_credential_pool(provider) if isinstance(r, dict)):
                 raise HTTPException(404, 'Account no longer exists.')
-            if parked:
-                result = api.action({'action': 'park', 'provider': provider, 'target': entry_id})
-            else:
-                result = account_pool.unpark(api, provider, entry_id)
+            change = account_pool.park if parked else account_pool.unpark
+            result = change(api, provider, entry_id, held)
     except HTTPException as exc:
         if exc.status_code == 404:
             raise HTTPException(404, 'Account no longer exists.') from None
-        raise HTTPException(409, 'Account state could not be changed. Refresh and try again.') from None
+        raise HTTPException(409, 'Another account change is running. Try again in a moment.') from None
     except (Exception, SystemExit):
         raise HTTPException(502, 'Account state could not be changed.') from None
     if not result.get('ok'):
-        message = 'Parking the last working account for a provider is not allowed.' if (
-            parked and 'last working' in result.get('output', '')) else 'Account state could not be changed. Refresh and try again.'
-        raise HTTPException(409, message)
+        status, message = _PARK_ERRORS.get(result.get('error'), (409, 'Account state could not be changed. Refresh and try again.'))
+        raise HTTPException(status, message)
     return {'ok': True}
 
 
@@ -755,24 +780,29 @@ def start_account_signin(body: dict = Body(...)):
         raise HTTPException(400, 'Choose a supported provider and sign-in method.')
     if not isinstance(label, str) or not re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[\w-]+", label.strip()) or len(label) > 128:
         raise HTTPException(400, 'Enter the account email used for sign-in.')
+    root, pending = _hermes_root(), _pool_files()[1]
     try:
-        result = api.signin_start({'mode': 'add', 'provider': provider, 'method': method, 'target': label.strip()})
-        url = account_pool.authorization_url(provider, result.get('url'))
-        fid, kind = result.get('flow'), result.get('kind')
-        if not url or not isinstance(fid, str) or not account_pool.FLOW_ID.fullmatch(fid) or kind not in ('browser', 'device', 'code'):
-            if isinstance(fid, str):
-                api.signin_cancel({'flow': fid})
-            raise ValueError('Unexpected sign-in response')
-        public = {'flow': fid, 'kind': kind, 'url': url}
-        if kind == 'device':
-            code = result.get('user_code')
-            if not isinstance(code, str) or not re.fullmatch(r'[A-Z0-9-]{4,32}', code):
-                api.signin_cancel({'flow': fid})
-                raise ValueError('Missing device code')
-            public['user_code'] = code
-        return public
+        result = account_pool.signin_start(api, root, pending, provider, method, label.strip())
     except (Exception, SystemExit):
         raise HTTPException(502, 'Could not start provider sign-in. Check for an existing sign-in or try the Hermes CLI.') from None
+    if result is None:
+        raise HTTPException(409, 'Another account sign-in is in progress. Finish or cancel it first.')
+    fid, kind = result.get('flow'), result.get('kind')
+    url = account_pool.authorization_url(provider, result.get('url'))
+    code = result.get('user_code')
+    valid = (url and isinstance(fid, str) and account_pool.FLOW_ID.fullmatch(fid) and kind in ('browser', 'device', 'code')
+             and (kind != 'device' or (isinstance(code, str) and re.fullmatch(r'[A-Z0-9-]{4,32}', code))))
+    if not valid:
+        if isinstance(fid, str):
+            try:
+                account_pool.signin_cancel(api, root, pending, fid)
+            except (Exception, SystemExit):
+                pass
+        raise HTTPException(502, 'Could not start provider sign-in. Try the Hermes CLI.')
+    public = {'flow': fid, 'kind': kind, 'url': url}
+    if kind == 'device':
+        public['user_code'] = code
+    return public
 
 
 def _signin_flow(body):
@@ -792,7 +822,7 @@ def step_account_signin(body: dict = Body(...)):
         raise HTTPException(400, 'Enter the authorization code shown by the provider.')
     api = _pool_backend(required=True)
     try:
-        result = api.signin_step({'flow': fid, 'code': code})
+        result = account_pool.signin_step(api, _hermes_root(), _pool_files()[1], fid, code)
     except (Exception, SystemExit):
         raise HTTPException(502, 'Could not check the sign-in. Try again.') from None
     status = result.get('status')
@@ -807,7 +837,7 @@ def cancel_account_signin(body: dict = Body(...)):
     fid = _signin_flow(body)
     api = _pool_backend(required=True)
     try:
-        api.signin_cancel({'flow': fid})
+        account_pool.signin_cancel(api, _hermes_root(), _pool_files()[1], fid)
     except (Exception, SystemExit):
         raise HTTPException(502, 'Could not cancel the sign-in.') from None
     return {'ok': True}

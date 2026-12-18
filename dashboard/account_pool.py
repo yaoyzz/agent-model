@@ -36,28 +36,52 @@ def home_scope(home):
         reset_hermes_home_override(token)
 
 
-def companion(root):
-    """Only load the fixed integration from an enabled installed plugin, never a project copy."""
-    from hermes_cli.config import load_config_readonly
-    from hermes_constants import get_hermes_home
+_API = ('signin_start', 'signin_step', 'signin_cancel', '_signin_methods', '_exclusive', '_timer')
+_CORE = ('_pool', '_read_parked', '_write_parked', '_hold', '_hold_until', '_park_mark', '_log')
 
-    cfg = load_config_readonly().get('plugins') or {}
-    if COMPANION in (cfg.get('disabled') or []) or COMPANION not in (cfg.get('enabled') or []):
+
+def _admitted_dir(root):
+    """The companion tree the root profile's own plugin loader enables, validated before any import.
+
+    Uses Hermes' loader rule (``plugins.enabled`` must be a list; ``plugins.disabled`` and plugin
+    identity are honoured), then checks the manifests name account-pool 4.x and its dashboard API.
+    Anything unexpected fails closed: the page stays read-only.
+    """
+    from pm.plugin_declarations import read_native_manifest
+    from pm.plugins_state import _enabled_from_config, read_home_selection
+
+    root = Path(root)
+    target = (root / 'plugins' / COMPANION).resolve()
+    selected = _enabled_from_config(read_home_selection(root) or {}, root / 'plugins')
+    if not any(tree is not None and Path(tree).resolve() == target for _name, tree in selected):
         return None
-    home = Path(get_hermes_home())
-    for base in dict.fromkeys((home, root)):
-        directory = (base / 'plugins' / COMPANION).resolve()
-        file = directory / 'dashboard' / 'plugin_api.py'
-        if not file.is_file() or not file.resolve().is_relative_to(directory):
-            continue
-        # Match the host's module name to reuse its lock, caches and live OAuth flows.
-        name = 'hermes_dashboard_plugin_account-pool'
-        with _LOAD_LOCK:
-            loaded = sys.modules.get(name)
-            if loaded is not None:
-                if Path(loaded.__file__ or '.').resolve() != file.resolve():
-                    return None
-                return loaded if callable(getattr(loaded, 'signin_start', None)) else None
+    manifest = read_native_manifest(target / 'plugin.yaml')
+    if manifest.get('name') != COMPANION or not re.fullmatch(r'4\.\d+(\.\d+)?', str(manifest.get('version', ''))):
+        return None
+    dash = _json(target / 'dashboard' / 'manifest.json', 64 << 10)
+    api = (target / 'dashboard' / 'plugin_api.py').resolve()
+    if dash.get('name') != COMPANION or dash.get('api') != 'plugin_api.py' or not api.is_file() \
+            or not api.is_relative_to(target):
+        return None
+    return api
+
+
+def companion(root):
+    """The enabled account-pool 4.x dashboard module of the root profile, or ``None``."""
+    try:
+        file = _admitted_dir(root)
+    except (Exception, SystemExit):
+        return None
+    if file is None:
+        return None
+    # Match the host's module name to reuse its lock, caches and live OAuth flows.
+    name = 'hermes_dashboard_plugin_account-pool'
+    with _LOAD_LOCK:
+        mod = sys.modules.get(name)
+        if mod is not None:
+            if Path(getattr(mod, '__file__', None) or '.').resolve() != file:
+                return None
+        else:
             spec = importlib.util.spec_from_file_location(name, file)
             if spec is None or spec.loader is None:
                 return None
@@ -68,7 +92,32 @@ def companion(root):
             except (Exception, SystemExit):
                 sys.modules.pop(name, None)
                 return None
-            return mod if callable(getattr(mod, 'signin_start', None)) else None
+    core = getattr(mod, 'core', None)
+    if not all(callable(getattr(mod, a, None)) for a in _API) or not isinstance(getattr(mod, '_FLOWS', None), dict) \
+            or not all(callable(getattr(core, a, None)) for a in _CORE):
+        return None
+    return mod
+
+
+def management_block(root):
+    """Why this request may not change the shared pool, or ``None`` when it may.
+
+    Pool writes load credentials, and a load hydrates environment-backed sources from the active
+    secret scope. Only a request bound to the root profile (home and secrets) may write the root
+    pool; another profile's dashboard would mix its secrets into shared state.
+    """
+    try:
+        import hermes_constants as hc
+        from agent.secret_scope import current_secret_scope_home
+        root = Path(root).resolve()
+        if Path(hc.get_hermes_home()).resolve() != root:
+            return 'Switch Hermes to the default profile to manage shared accounts.'
+        stamp = current_secret_scope_home()
+        process = getattr(hc, 'get_process_hermes_home', hc.get_hermes_home)
+        if Path(stamp or process()).resolve() != root:
+            return 'Switch Hermes to the default profile to manage shared accounts.'
+    except (Exception, SystemExit):
+        return 'Account management is unavailable in this Hermes version.'
     return None
 
 
@@ -170,7 +219,7 @@ def _quota_for_entry(entry, now, requests):
     return weekly, session, snap.fetched_at.timestamp(), any(q and q['remaining'] <= 0 for q in windows.values())
 
 
-def inventory(root, live, api):
+def inventory(root, live, api, block=None):
     from agent.credential_pool import PooledCredential, _exhausted_until
     from hermes_cli.auth import read_credential_pool
 
@@ -222,20 +271,95 @@ def inventory(root, live, api):
                 rotation = 'scheduled' if api._timer().get('active') else 'native'
             except (Exception, SystemExit):
                 rotation = 'unknown'
-    return {'accounts': rank_accounts(rows, now), 'rotation': rotation, 'management': api is not None,
-            'signin': signin_options(api)}
+    managed = api is not None and block is None
+    return {'accounts': rank_accounts(rows, now), 'rotation': rotation, 'management': managed,
+            'management_note': None if managed else block if api is not None else None,
+            'signin': signin_options(api) if managed else []}
 
 
-def unpark(api, provider, entry_id):
-    """Release the companion's park without resetting Hermes' model cooldowns.
+# ---- park / unpark -------------------------------------------------------------------------------
 
-    The 4.x unpark command uses ``reset_status``, which also clears entitlement and
-    model-level rate-limit observations for the entry. Use the same locked native
-    mutation and reset marker, but keep those observations when removing the park.
+# Non-secret account-wide cooldown fields saved while a park overrides them.
+_HELD_FIELDS = ('last_status_at', 'last_error_code', 'last_error_reason', 'last_error_reset_at')
+_HELD_EXTRA = ('failure_reason', 'cooldown_kind')
+
+
+def _write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding='utf-8')
+    tmp.replace(path)
+
+
+def _usable(entry, now, parked):
+    """Selectable right now for at least some model: signed in, not parked, no account-wide cooldown
+    and no exhausted quota window. Model-scoped cooldowns don't make a whole account unusable."""
+    from agent.credential_pool import _exhausted_until
+
+    if entry.last_status == 'dead' or (entry.provider, entry.id) in parked or entry.last_error_reason == 'parked':
+        return False
+    until = _exhausted_until(entry)
+    if until is not None and until > now:
+        return False
+    try:
+        return not _quota_for_entry(entry, now, [])[3]
+    except (ImportError, ValueError, TypeError, OSError):
+        return True
+
+
+def park(api, provider, entry_id, held_path):
+    """Park through account-pool's own park list and Hermes hold, with a stricter last-account guard.
+
+    The account-wide cooldown the park overrides is kept in ``held_path`` (no secrets) so unpark can
+    restore it. Returns ``{'ok': bool, 'error': str}``.
     """
+    core = api.core
+    with api._exclusive():
+        parks = core._read_parked()
+        listed = {(p.get('_provider'), p.get('id')) for p in parks}
+        pool = core._pool(provider)
+        with pool._lock:
+            entries = pool.entries()
+            entry = next((e for e in entries if e.id == entry_id), None)
+            if entry is None:
+                return {'ok': False, 'error': 'missing'}
+            if (provider, entry_id) in listed or core._park_mark(entry):
+                return {'ok': True}
+            now = time.time()
+            if _usable(entry, now, listed) and not any(
+                    e.id != entry_id and _usable(e, now, listed) for e in entries):
+                return {'ok': False, 'error': 'last'}
+            held = _json(held_path, 1 << 20)
+            from agent.credential_pool import _exhausted_until
+            until = _exhausted_until(entry)
+            if entry.last_status == 'exhausted' and until is not None and until > now:
+                held[f'{provider}:{entry_id}'] = {
+                    **{k: getattr(entry, k, None) for k in _HELD_FIELDS},
+                    'last_error_reset_at': until,
+                    'extra': {k: entry.extra[k] for k in _HELD_EXTRA if isinstance(entry.extra.get(k), (str, int, float))}}
+                _write_json(held_path, held)
+            item = {'_provider': provider, 'id': entry_id, 'label': entry.label, '_parked_at': now,
+                    '_parked_at_h': time.strftime('%Y-%m-%d %H:%M'), '_by': 'agent-model'}
+            core._write_parked(parks + [item])  # list first: balance re-applies any park it lists
+            if not core._hold(pool, entry_id, core._hold_until(item)):
+                core._write_parked(parks)
+                return {'ok': False, 'error': 'hold'}
+        core._log(provider, 'park', f'Parked account {entry_id} from Agent Model.')
+    return {'ok': True}
+
+
+def unpark(api, provider, entry_id, held_path):
+    """Release a park, keeping model cooldowns and their kinds, and restoring an account-wide cooldown
+    that is still running (saved at park time, or an exhausted quota window seen since).
+
+    account-pool 4.x unpark uses ``reset_status``, which also wipes entitlement benches and
+    model rate limits; this uses the same locked pool mutation without losing them.
+    """
+    from dataclasses import fields
     from agent.credential_pool_admin import _cleared_status_copy
 
     core = api.core
+    key = f'{provider}:{entry_id}'
     with api._exclusive():
         parks = core._read_parked()
         keep = [p for p in parks if (p.get('_provider'), p.get('id')) != (provider, entry_id)]
@@ -243,26 +367,142 @@ def unpark(api, provider, entry_id):
         with pool._lock:
             entry = next((e for e in pool.entries() if e.id == entry_id), None)
             if entry is None or (len(parks) == len(keep) and not core._park_mark(entry)):
-                return {'ok': False}
+                return {'ok': False, 'error': 'missing' if entry is None else 'not-parked'}
+            held = _json(held_path, 1 << 20)
             core._write_parked(keep)
             try:
                 if core._park_mark(entry):
-                    cleared = replace(_cleared_status_copy(entry), model_cooldowns=entry.model_cooldowns)
                     now = time.time()
+                    names = {f.name for f in fields(entry)}
+                    model_state = {k: getattr(entry, k) for k in ('model_cooldowns', 'model_cooldown_kinds') if k in names}
+                    prior = held.get(key) if isinstance(held.get(key), dict) else {}
+                    waits = []
+                    if number(prior.get('last_error_reset_at')) and prior['last_error_reset_at'] > now:
+                        waits.append(prior['last_error_reset_at'])
                     week, session, _, _ = _quota_for_entry(entry, now, [])
-                    waits = [q['reset_at'] for q in (week, session)
-                             if q and q['remaining'] == 0 and q['reset_at'] and q['reset_at'] > now]
+                    waits += [q['reset_at'] for q in (week, session)
+                              if q and q['remaining'] <= 0 and q['reset_at'] and q['reset_at'] > now]
                     if waits:
-                        cleared = replace(cleared, last_status='exhausted', last_status_at=now,
-                                          last_error_code=429, last_error_reason='rate_limit_error',
-                                          last_error_reset_at=max(waits))
-                    pool._replace_entry(entry, cleared)
-                    pool._persist(status_cleared_ids=[entry_id])
+                        # Still limited: replace the park with the real cooldown. A newer status
+                        # time wins Hermes' recency merge; no reset marker is written.
+                        extra = {k: v for k, v in entry.extra.items() if k not in _HELD_EXTRA}
+                        extra.update(prior.get('extra') or {})
+                        restored = replace(entry, **model_state, last_status='exhausted', last_status_at=now,
+                                           last_error_code=prior.get('last_error_code') or 429,
+                                           last_error_reason=prior.get('last_error_reason') or 'rate_limit_error',
+                                           last_error_message=None, last_error_reset_at=max(waits), extra=extra)
+                        pool._replace_entry(entry, restored)
+                        pool._persist()
+                    else:
+                        cleared = replace(_cleared_status_copy(entry), **model_state)
+                        pool._replace_entry(entry, cleared)
+                        pool._persist(status_cleared_ids=[entry_id])
             except Exception:
                 core._write_parked(parks)
                 raise
-        core._log(provider, 'unpark', f'Unparked account {entry_id}.')
+            if key in held:
+                held.pop(key)
+                _write_json(held_path, held)
+        core._log(provider, 'unpark', f'Unparked account {entry_id} from Agent Model.')
     return {'ok': True}
+
+
+# ---- sign-in ------------------------------------------------------------------------------------
+
+_SIGNIN_LOCK = threading.Lock()
+
+
+def _suppressed(provider):
+    from hermes_cli.auth import suppressed_credential_sources
+    return sorted(suppressed_credential_sources(provider))
+
+
+def reconcile_signins(api, root, path):
+    """Re-suppress credential sources a cancelled, failed or abandoned sign-in un-suppressed.
+
+    ``hermes auth add`` clears every suppression for its provider before it authorizes. A pending
+    record (source names only) lives in ``path`` until the flow succeeds, so this also repairs
+    state after a dashboard restart.
+    """
+    from hermes_cli.auth import is_source_suppressed, suppress_credential_source
+
+    with _SIGNIN_LOCK:
+        pending = _json(path, 1 << 20)
+        if not pending:
+            return
+        expire = getattr(api, '_expire_flows', None)
+        if callable(expire):
+            expire()
+        stale = {fid: rec for fid, rec in pending.items() if fid not in api._FLOWS}
+        if not stale:
+            return
+        with home_scope(root):
+            for rec in stale.values():
+                provider = rec.get('provider') if isinstance(rec, dict) else None
+                if not isinstance(provider, str) or not PROVIDER.fullmatch(provider):
+                    continue
+                for src in rec.get('suppressed') or ():
+                    if isinstance(src, str) and not is_source_suppressed(provider, src):
+                        suppress_credential_source(provider, src)
+        _write_json(path, {k: v for k, v in pending.items() if k not in stale})
+
+
+def signin_start(api, root, path, provider, method, label):
+    """One dashboard sign-in at a time; snapshot suppressions before ``hermes auth add`` clears them."""
+    reconcile_signins(api, root, path)
+    with _SIGNIN_LOCK:
+        expire = getattr(api, '_expire_flows', None)
+        if callable(expire):
+            expire()
+        if api._FLOWS:
+            return None
+        with home_scope(root):
+            before = _suppressed(provider)
+        try:
+            result = api.signin_start({'mode': 'add', 'provider': provider, 'method': method, 'target': label})
+        except BaseException:
+            # A relay may have started (and un-suppressed) before failing; put the markers back.
+            from hermes_cli.auth import is_source_suppressed, suppress_credential_source
+            with home_scope(root):
+                for src in before:
+                    if not is_source_suppressed(provider, src):
+                        suppress_credential_source(provider, src)
+            raise
+        fid = result.get('flow')
+        if isinstance(fid, str) and FLOW_ID.fullmatch(fid):
+            pending = _json(path, 1 << 20)
+            pending[fid] = {'provider': provider, 'suppressed': before, 'created': time.time()}
+            _write_json(path, pending)
+        return result
+
+
+def signin_step(api, root, path, fid, code):
+    with _SIGNIN_LOCK:
+        flow = api._FLOWS.get(fid)
+        if flow is not None:
+            # account-pool 4.x completes with the first pool row missing from its pre-login snapshot.
+            # Rows another sign-in added meanwhile carry another label: put them in the snapshot so
+            # this flow can't verify or delete them.
+            try:
+                with api._exclusive():
+                    foreign = {e.id for e in api.core._pool(flow['provider']).entries()
+                               if e.id not in flow['before'] and e.label != flow['label']}
+                    flow['before'] |= foreign
+            except (Exception, SystemExit):
+                return {'status': 'pending'}
+        result = api.signin_step({'flow': fid, 'code': code})
+        if result.get('status') == 'done':
+            pending = _json(path, 1 << 20)
+            if pending.pop(fid, None) is not None:
+                _write_json(path, pending)
+    if result.get('status') != 'pending':
+        reconcile_signins(api, root, path)
+    return result
+
+
+def signin_cancel(api, root, path, fid):
+    api.signin_cancel({'flow': fid})
+    reconcile_signins(api, root, path)
 
 
 def signin_options(api):
