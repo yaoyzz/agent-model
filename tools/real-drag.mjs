@@ -97,6 +97,18 @@ try {
   for (const width of [390, 1400]) {
     await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
     await sleep(160)
+    const version = await evaluate(`(() => {
+      const pool = document.querySelector('.bm-pool').getBoundingClientRect()
+      const badge = document.querySelector('footer.bm-zone')?.getBoundingClientRect()
+      return badge && badge.top > pool.bottom && Math.abs(badge.left - pool.left) <= 1 && badge.width < 100 && badge.height < 32
+    })()`)
+    if (!version) throw new Error('Expected a compact version badge below the left edge of Account Config')
+    const neutralPark = await evaluate(`(() => {
+      const park = document.querySelector('[aria-label="Park Personal"]')
+      const muted = document.querySelector('.bm-pool h2 .bm-muted')
+      return !park.disabled && getComputedStyle(park).color === getComputedStyle(muted).color
+    })()`)
+    if (!neutralPark) throw new Error('Park should be grey and clickable')
     const metrics = await evaluate(`Array.from(document.querySelectorAll('.bm-pool-row'), row => {
       const mark = row.querySelector('.bm-provider-mark svg')
       const bars = Array.from(row.querySelectorAll('.bm-meter'), m => {

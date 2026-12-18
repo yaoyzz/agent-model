@@ -362,6 +362,61 @@ class PoolApiTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(auth.read_credential_pool('anthropic'), previous)
 
+    def test_native_claude_fallback_requires_a_matching_visible_login(self):
+        import json
+        from agent.credential_pool import PooledCredential
+        from hermes_constants import get_hermes_home
+        worker = self.home / 'profiles' / 'worker'
+        worker.mkdir(parents=True)
+        (worker / 'config.yaml').write_text('model: {provider: openai-codex}', encoding='utf-8')
+        with closing(sqlite3.connect(worker / 'state.db')) as db, db:
+            db.executescript("""
+                CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL);
+                CREATE TABLE sessions(id TEXT, parent_session_id TEXT, end_reason TEXT, billing_provider TEXT,
+                                      model TEXT, started_at REAL, last_activity_at REAL, model_config TEXT);
+                CREATE TABLE session_model_usage(session_id TEXT, billing_provider TEXT, model TEXT,
+                                                 task TEXT, last_seen REAL);
+            """)
+            for sid, host in [('live', 'api.anthropic.com'), ('custom', 'custom.example'), ('idle', 'api.anthropic.com')]:
+                cfg = {'_context_route': {'provider': 'anthropic', 'model': sid, 'base_url': 'https://' + host}}
+                db.execute("INSERT INTO sessions VALUES (?, NULL, NULL, 'anthropic', ?, 1, 1, ?)",
+                           (sid, sid, json.dumps(cfg)))
+                db.execute('INSERT INTO session_turn_leases VALUES (?, ?)', (sid, time.time()+60))
+                if sid != 'idle':
+                    db.execute("INSERT INTO session_model_usage VALUES (?, 'anthropic', ?, '', 2)", (sid, sid))
+        entry = PooledCredential('anthropic', 'borrowed', 'Claude Code', 'oauth', 0, 'claude_code', 'fixture-login')
+        def rows():
+            return [entry] if Path(get_hermes_home()) == self.home else []
+        def assignments():
+            res = self.client.get('/activity')
+            self.assertNotIn('fixture-login', res.text)
+            self.assertNotIn('https://', res.text)
+            self.assertEqual(set(res.json()['current']['worker']), {'provider', 'model'})
+            return {a['model']: a for a in res.json()['assignments']}
+        with (patch('agent.allowance.anthropic.anthropic_usage_rows', side_effect=rows),
+              patch('agent.allowance.anthropic.anthropic_usage_token', return_value='fixture-login') as preview,
+              patch('agent.credential_sources.adopt_claude_code_login_enabled', return_value=True) as adopt,
+              patch('hermes_cli.auth.is_source_suppressed', return_value=False) as suppressed,
+              patch('agent.account_usage_cache.refresh_account_usage_entries_async')):
+            live = assignments()
+            self.assertEqual(live['live']['id'], 'claude-code-borrowed')
+            self.assertTrue(live['live']['inferred'])
+            self.assertIsNone(live['custom']['id'])
+            self.assertIsNone(live['idle']['id'])
+            preview.assert_called_once_with([], refresh=False)
+            row = self.client.get('/account-pool').json()['accounts'][0]
+            self.assertEqual(row['bots'], [{'name': 'worker', 'model': 'live', 'inferred': True}])
+            preview.return_value = 'different-login'
+            self.assertIsNone(assignments()['live']['id'])
+            preview.reset_mock()
+            preview.return_value = 'fixture-login'
+            adopt.return_value = False
+            self.assertIsNone(assignments()['live']['id'])
+            adopt.return_value = True
+            suppressed.return_value = True
+            self.assertIsNone(assignments()['live']['id'])
+            preview.assert_not_called()
+
     def test_claude_worker_only_login_visible_once_and_distinct_from_shared_accounts(self):
         from agent.credential_pool import PooledCredential
         from hermes_constants import get_hermes_home

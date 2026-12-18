@@ -243,6 +243,9 @@ def live_assignments(root, homes, turns, now, claude=None):
                 candidates = claude.view(homes[name])
                 if len(candidates) == 1 and claude.borrowed(candidates[0]):
                     entry_id, inferred = claude.reference, True
+                elif (not candidates and route.get('native_claude') and not record
+                      and not ids(homes[name], provider) and claude.matches_fallback(homes[name], homes.values())):
+                    entry_id, inferred = claude.reference, True
         # One result per lease, even if parallel workers share every visible field.
         assigned.append({'name': name, 'provider': provider, 'id': entry_id,
                          'model': model[:256], 'inferred': inferred})
@@ -446,6 +449,7 @@ class ClaudeLogins:
     def __init__(self, root):
         self.root = root
         self._views = {}
+        self._failed = set()
 
     def view(self, home):
         if home not in self._views:
@@ -454,6 +458,7 @@ class ClaudeLogins:
                 with home_scope(home):
                     self._views[home] = anthropic_usage_rows()
             except (OSError, ValueError, RuntimeError, ImportError):
+                self._failed.add(home)
                 self._views[home] = []
         return self._views[home]
 
@@ -470,6 +475,26 @@ class ClaudeLogins:
                 if self.borrowed(candidate):
                     return replace(candidate, id=self.reference)
         return None
+
+    def matches_fallback(self, home, homes):
+        """Match a worker's native fallback only to an already visible Claude Code login."""
+        rows = self.view(home)
+        if rows or home in self._failed:
+            return False
+        try:
+            from agent.allowance.anthropic import anthropic_usage_token
+            from agent.credential_sources import adopt_claude_code_login_enabled
+            from hermes_cli.auth import is_source_suppressed
+            visible = self.detached(homes)
+            if visible is None:
+                return False
+            with home_scope(home):
+                if not adopt_claude_code_login_enabled() or is_source_suppressed('anthropic', 'claude_code'):
+                    return False
+                # No login selection, refresh, persistence or cross-profile use.
+                return anthropic_usage_token(rows, refresh=False) == visible.runtime_api_key
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            return False
 
     def hydrate(self, entry, raw, homes):
         if (entry.provider != 'anthropic' or entry.source != 'claude_code' or entry.runtime_api_key

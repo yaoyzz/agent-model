@@ -1500,6 +1500,12 @@ function createAgentModelApp(env) {
         active.get(key).push(item)
       }
     }
+    // Activity can report a new login before the slower inventory poll.
+    // Retry once per missing set, never on every tick or for an unknown ID.
+    const missing = data && [...new Set(unconfirmed.filter(item => item.id).map(accountKey))].sort().join('|')
+    useEffect(() => {
+      if (missing && !document.hidden) load()
+    }, [missing, load])
     const seen = new Set((assignments ?? data?.accounts.flatMap(row => row.bots || []) ?? []).map(a => a.name))
     for (const name of activity.running) {
       if (!seen.has(name)) unconfirmed.push({ name, model: activity.current[name]?.model })
@@ -1514,16 +1520,16 @@ function createAgentModelApp(env) {
       return [...groups].map(([key, b]) => h('small', { key },
         (identities.get(b.name) || b.name) + ' · ' + (b.model || 'Waiting for model'),
         b.count > 1 ? ' ×' + b.count : null,
-        b.inferred ? h('span', { className: 'bm-muted', title: 'Only one account in this agent’s provider pool; not confirmed by the tracker.' }, ' (inferred)') : null))
+        b.inferred ? h('span', { className: 'bm-muted', title: 'Matched by the agent’s only provider login or its native Claude Code fallback, not by the session tracker.' }, ' (inferred)') : null))
     }
     const rotating = data?.accounts.filter(row => row.in_rotation ?? ['Active', 'Available'].includes(row.status)).length
-    return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Pool' },
-      h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Pool',
+    return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Config' },
+      h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Config',
         data ? h('span', { className: 'bm-muted', title: 'In rotation / total logins' }, ` (${rotating}/${data.accounts.length})`) : null),
         h('div', { className: 'bm-card-tools' },
           count ? h(Btn, { variant: 'ghost', 'aria-label': 'Show hidden accounts', 'aria-pressed': reveal,
             onClick: () => setReveal(!reveal) }, (reveal ? 'Hide' : 'Show') + ' hidden (' + count + ')') : null,
-          h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh account pool' }, 'Refresh'),
+          h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh Account Config' }, 'Refresh'),
           h(Btn, { variant: 'primary', icon: '+', disabled: !data?.signin?.length || busy, onClick: () => setAdd(data.signin) }, 'Add Account'))),
       error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
       !data ? (error ? null : h('p', { className: 'bm-muted' }, 'Loading accounts…'))
@@ -1554,7 +1560,7 @@ function createAgentModelApp(env) {
               h('div', { className: 'bm-pool-bots' }, runningBots(running)),
               h('div', { className: 'bm-pool-actions' },
                 row.read_only ? h('small', { className: 'bm-muted', title: parkNote }, 'External')
-                  : h(Btn, { disabled: busy, title: parkNote || action, className: 'bm-park',
+                  : h(Btn, { disabled: busy, title: parkNote || action, className: action === 'Park' ? 'bm-park' : 'bm-unpark',
                   onClick: () => parkNote ? setError(parkNote) : change(row), 'aria-label': action + ' ' + name }, action),
                 h(Btn, { variant: 'ghost', title: eye, 'aria-label': eye, onClick: () => toggleHidden(key) },
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
@@ -1568,7 +1574,7 @@ function createAgentModelApp(env) {
       data && hiddenTurns.length ? h('div', { className: 'bm-pool-unconfirmed' },
         h('small', { className: 'bm-muted' }, 'Hidden account'), runningBots(hiddenTurns)) : null,
       data && unconfirmed.length ? h('div', { className: 'bm-pool-unconfirmed' },
-        h('small', { className: 'bm-muted' }, 'Account unconfirmed'), runningBots(unconfirmed)) : null,
+        h('small', { className: 'bm-muted', title: 'No reliable login match. For multiple logins, enable Account Pool tracking in the agent’s profile and wait for a completed request.' }, 'Account unconfirmed'), runningBots(unconfirmed)) : null,
       renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
         onSave: alias => change(renaming, 'alias', alias) }) : null,
       deleting ? h(Modal, {
@@ -1825,7 +1831,7 @@ function createAgentModelApp(env) {
 
     return h('div', Object.assign({ className: cx('bm-root', createOver && 'bm-root--create'), ref: rootRef, style: scheme ? { colorScheme: scheme } : undefined }, pageDrop),
       h('header', { className: 'bm-head' },
-        h('div', { className: 'bm-head-text' }, h('h1', null, 'Model Configuration')),
+        h('div', { className: 'bm-head-text' }, h('h1', null, 'Agent Config')),
         h('div', { className: 'bm-head-actions' },
           view && view.warnings ? h('span', { className: 'bm-warn', title: 'Some rules use a model that is outdated or not usable' },
             h('span', { className: 'bm-warn-icon' }, '\u26A0'), h('span', { className: 'bm-warn-text' }, view.warnings + (view.warnings === 1 ? ' rule needs' : ' rules need') + ' attention')) : null,
@@ -1852,6 +1858,7 @@ function createAgentModelApp(env) {
         : null,
       body,
       state ? h(AccountPool, { bots: state.bots, activity, showUsage }) : null,
+      env.version ? h('footer', { className: 'bm-zone bm-version' }, 'v ' + env.version) : null,
       editor ? h(RuleEditor, { rule: editor.rule, onSave: saveRule, onClose: () => setEditor(null) }) : null,
       confirm ? h(Modal, {
         title: 'Delete rule \u201C' + confirm.name + '\u201D?',
@@ -1931,6 +1938,7 @@ const AGENT_MODEL_CSS = `
 .bm-rules > .bm-card { flex: 1 1 300px; min-width: 0; max-width: 100%; }
 .bm-rules > .bm-card.bm-folded { flex: 0 0 40px; }
 .bm-zone { border: 1px solid var(--bm-border); border-radius: 10px; background: var(--bm-card); padding: 12px; transition: border-color .12s, box-shadow .12s, background-color .12s; }
+.bm-version { width: fit-content; margin-top: 12px; padding: 4px 9px; font-size: 11px; line-height: 16px; color: var(--bm-muted); font-variant-numeric: tabular-nums; }
 .bm-zone--over { border-color: var(--bm-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--bm-accent) 35%, transparent); background: color-mix(in srgb, var(--bm-accent) 7%, var(--bm-card)); }
 .bm-unassigned { border-style: dashed; }
 .bm-card--bad { border-color: color-mix(in srgb, var(--bm-err-c) 55%, var(--bm-border)); }
@@ -2119,7 +2127,9 @@ const AGENT_MODEL_CSS = `
 .bm-pool-list { display: grid; margin: 0; padding: 0; list-style: none; container-type: inline-size; }
 .bm-pool-row { display: grid; grid-template-columns: minmax(128px, 1.3fr) repeat(2, minmax(110px, .8fr)) minmax(90px, 1fr) auto; align-items: center; gap: 4px 10px; padding: 6px 0; border-top: 1px solid var(--bm-border); font-size: 12px; }
 .bm-pool-row > div { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 6px; min-width: 0; overflow-wrap: anywhere; }
-.bm-pool-actions .bm-park:not(:disabled) { color: var(--bm-accent); border-color: color-mix(in srgb, var(--bm-accent) 45%, transparent); }
+.bm-pool-actions .bm-unpark:not(:disabled) { color: var(--bm-accent); border-color: color-mix(in srgb, var(--bm-accent) 45%, transparent); }
+.bm-pool-actions .bm-park:not(:disabled) { color: var(--bm-muted); background: var(--bm-input-bg); }
+.bm-pool-actions .bm-park:hover:not(:disabled) { color: var(--bm-fg); background: var(--bm-hover); }
 .bm-pool-row .bm-pool-actions { flex-wrap: nowrap; gap: 2px; }
 .bm-pool-actions .bm-btn { padding: 3px 6px; min-height: 26px; font-size: 12px; }
 .bm-pool-actions .bm-trash:hover { color: var(--bm-err-c); }

@@ -593,7 +593,7 @@ def get_state(wait: bool = Query(False, description="Wait for provider catalogs 
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-def _state_row(home: Path, query: str, timestamp: float, *, many: bool = False):
+def _state_row(home: Path, query: str, param: float | str, *, many: bool = False):
     """Read a bounded query without opening a Hermes store (which can migrate a database)."""
     db = home / "state.db"
     try:
@@ -609,7 +609,7 @@ def _state_row(home: Path, query: str, timestamp: float, *, many: bool = False):
         if not wal.is_file():
             uri += "&immutable=1"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
-            result = conn.execute(query, (timestamp,))
+            result = conn.execute(query, (param,))
             return result.fetchall() if many else result.fetchone()
     except (sqlite3.Error, OSError):
         return None
@@ -691,6 +691,15 @@ _LIVE_USAGE = _LIVE_ROUTES + """
     WHERE u.task = '' AND u.model != ''"""
 
 
+# Only a measured main call to the native service can support fallback
+# attribution. Select the matching model only; never return endpoint data.
+_NATIVE_CLAUDE = """
+    SELECT json_extract(model_config, '$._context_route.model') FROM sessions
+    WHERE id = ? AND json_extract(model_config, '$._context_route.provider') = 'anthropic'
+      AND rtrim(json_extract(model_config, '$._context_route.base_url'), '/')
+          IN ('https://api.anthropic.com', 'https://api.anthropic.com/v1')"""
+
+
 def _profile_turns(home, now):
     # Older stores may have no usage table or only a lease. Preserve their
     # running indicator without pretending we know which model was called.
@@ -705,12 +714,16 @@ def _profile_turns(home, now):
                              "WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer')", now, many=True)
         rows = [(root, sid, '', '', 0, 0) for root, sid in ids or ()]
     chains = defaultdict(set)
-    routes = {}
-    for root, sid, provider, model, _, _ in rows:
+    routes: dict[str, dict[str, Any]] = {}
+    for root, sid, provider, model, measured, _ in rows:
         chains[root].add(sid)
         if isinstance(model, str) and model.strip() and root not in routes:
             routes[root] = {'provider': provider.strip() if isinstance(provider, str) else '',
                             'model': model.strip()}
+            if measured and provider == 'anthropic':
+                native = _state_row(home, _NATIVE_CLAUDE, sid)
+                if native and native[0] == model:
+                    routes[root]['native_claude'] = True
     return chains, routes
 
 
@@ -725,7 +738,8 @@ def _activity_snapshot(homes=None, claude=None):
     for name in running:
         chains, routes = _profile_turns(homes[name], now)
         if routes:
-            current[name] = next(iter(routes.values()))
+            first = next(iter(routes.values()))
+            current[name] = {'provider': first['provider'], 'model': first['model']}
         turns.extend((name, sessions, routes.get(root, {})) for root, sessions in chains.items())
     result = {'running': running, 'current': current}
     if turns:

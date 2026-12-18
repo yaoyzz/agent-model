@@ -216,7 +216,8 @@ async function exercise(Page, backend) {
   assert.match(warn.textContent, /Retired/)
   assert.match(warn.getAttribute('title'), /Retired by openai-codex/)
   assert.ok(container.textContent.includes('1 rule needs attention'))
-  assert.equal(container.querySelector('h1').textContent, 'Model Configuration')
+  assert.equal(container.querySelector('h1').textContent, 'Agent Config')
+  assert.equal(container.querySelector('.bm-pool + footer.bm-zone')?.textContent, 'v ' + VERSION)
   assert.equal(container.querySelector('.bm-desc, .bm-tip'), null)
   assert.equal(container.querySelector('.bm-banner--warn'), null, 'no restart banner when versions match')
   assert.ok(!document.getElementById('agent-model-style').textContent.includes('background: var(--ui-bg-input'), 'inputs never use the host\'s fixed white input colour')
@@ -567,9 +568,9 @@ async function mount(t, backend, { usage = false } = {}) {
   return container
 }
 
-test('Model Configuration starts with a thin Unassigned rail and independently collapsible rules', async t => {
+test('Agent Config starts with a thin Unassigned rail and independently collapsible rules', async t => {
   const page = await mount(t, makeBackend())
-  assert.equal(page.querySelector('h1').textContent, 'Model Configuration')
+  assert.equal(page.querySelector('h1').textContent, 'Agent Config')
   const un = page.querySelector('.bm-unassigned')
   const rule = card(page, 'Smart')
   for (const [column, name, start] of [[un, 'Unassigned', false], [rule, 'Smart', true]]) {
@@ -638,15 +639,43 @@ test('account assignments follow the same poll as running agents, even without t
   assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 1)
 })
 
+test('an identified login ahead of inventory gets one immediate refresh per missing set', async t => {
+  const backend = makeBackend()
+  let tick
+  const timer = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms === 5000) { tick = fn; return 5000 }
+    return timer(fn, ms)
+  })
+  t.mock.getter(document, 'hidden', () => false)
+  const account = { id: 'new', provider: 'openai-codex', label: 'New seat', status: 'Available' }
+  let reads = 0
+  backend.accounts = () => ({ accounts: ++reads === 1 ? [] : [account] })
+  backend.activity = () => ({ running: [], assignments: [] })
+  const page = await mount(t, backend)
+  const live = { name: 'alpha', provider: account.provider, model: 'actual-model', id: 'new' }
+  backend.activity = () => ({ running: ['alpha'], current: { alpha: live }, assignments: [live] })
+  await act(async () => tick())
+  assert.equal(reads, 2)
+  const pool = page.querySelector('.bm-pool')
+  assert.match(pool.textContent, /New seat.*Active.*Alpha Bot.*actual-model/s)
+  assert.doesNotMatch(pool.textContent, /unconfirmed/)
+  live.id = 'absent'
+  await act(async () => tick())
+  await act(async () => tick())
+  assert.equal(reads, 3)
+  assert.match(pool.textContent, /Account unconfirmed.*Alpha Bot/s)
+})
+
 test('rotation counts all logins, including hidden ones, but excludes holds and limits', async t => {
   const backend = makeBackend()
   backend.accounts = () => ({ management: true, accounts: ['Available', 'Active', 'Parked', 'Rate-Limited', 'Available'].map((status, i) =>
     ({ id: String(i), label: 'Seat ' + i, status, provider: 'anthropic', bots: [], in_rotation: i < 2 })) })
   const page = await mount(t, backend)
   const header = page.querySelector('.bm-pool h2')
-  assert.match(header.textContent, /Account Pool \(2\/5\)/)
+  assert.match(header.textContent, /Account Config \(2\/5\)/)
   await act(async () => page.querySelector('[aria-label="Hide Seat 0"]').click())
-  assert.match(header.textContent, /Account Pool \(2\/5\)/)
+  assert.match(header.textContent, /Account Config \(2\/5\)/)
 })
 
 test('running accounts keep simultaneous turns and show missing and hidden assignments', async t => {
@@ -708,7 +737,7 @@ test('account pool is below the board and park/unpark updates without changing r
     return { ok: true }
   }
   const page = await mount(t, backend)
-  const pool = page.querySelector('section[aria-label="Account Pool"]')
+  const pool = page.querySelector('section[aria-label="Account Config"]')
   assert.ok(pool && page.querySelector('.bm-body').nextElementSibling === pool)
   await waitFor(() => pool.textContent.includes('72%'), 'weekly remaining')
   assert.match(pool.textContent, /Personal.*Active.*40%.*72%.*Alpha Bot.*gpt-6\.2-sol/s)
