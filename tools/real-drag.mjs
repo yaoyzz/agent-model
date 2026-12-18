@@ -113,6 +113,15 @@ try {
       bars.some(b => b.h !== 4 || b.w < 60 || b.error > 1 || !b.painted))) {
       throw new Error('Quota layout at ' + width + ': ' + JSON.stringify(metrics))
     }
+    const details = await evaluate(`Array.from(document.querySelectorAll('.bm-pool-row'), row => ({
+      resets: Array.from(row.querySelectorAll('.bm-pool-quota small'), s => s.textContent),
+      active: row.querySelector('.bm-pool-status').textContent === 'Active',
+      bots: row.querySelector('.bm-pool-bots').textContent
+    }))`)
+    if (details.some(({ resets, active }) => !active || !/^Resets in [0-9]+h [0-9]+m$/.test(resets[0]) ||
+        !/^Resets in [0-9]+d [0-9]+h$/.test(resets[1])) || !details[0].bots.includes('gpt-6.2-sol') ||
+        !details[1].bots.includes('claude-opus-5-5 (inferred)')) throw new Error(JSON.stringify(details))
+    console.log('PASS live account models and reset countdowns at ' + width + 'px')
     const colors = await evaluate(`(() => {
       const ctx = document.createElement('canvas').getContext('2d')
       return Object.fromEntries(Array.from(document.querySelectorAll('.bm-meter'), m => {

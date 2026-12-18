@@ -670,50 +670,72 @@ def get_all_usage():
     return {"usage": {name: _profile_usage(home, now) for name, home in homes.items()}}
 
 
-@router.get("/activity")
-def get_activity():
-    """A running turn is an unexpired lease, not a listening gateway. ``current`` names the model
-    a running bot is actually on (its live session's latest main-turn model, which may be a
-    fallback or a session ``/model`` switch), when its state database records one."""
+# Keep one chain per lease: compression is a continuation, not another user
+# or account. A fork of a non-compressed session is a separate conversation.
+_LIVE_SESSIONS = """
+    WITH RECURSIVE live(root, id) AS (
+        SELECT conversation_id, conversation_id FROM session_turn_leases
+        WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer')
+        UNION
+        SELECT l.root, s.id FROM sessions s JOIN live l ON s.parent_session_id = l.id
+        JOIN sessions p ON p.id = l.id WHERE p.end_reason = 'compression'
+    )"""
+_LIVE_ROUTES = _LIVE_SESSIONS + """
+    SELECT l.root, l.id, s.billing_provider, s.model, 0 AS measured,
+           COALESCE(s.last_activity_at, s.started_at) AS seen
+    FROM live l LEFT JOIN sessions s ON s.id = l.id"""
+_LIVE_USAGE = _LIVE_ROUTES + """
+    UNION ALL
+    SELECT l.root, l.id, u.billing_provider, u.model, 1, u.last_seen
+    FROM live l JOIN session_model_usage u ON u.session_id = l.id
+    WHERE u.task = '' AND u.model != ''"""
+
+
+def _profile_turns(home, now):
+    # Older stores may have no usage table or only a lease. Preserve their
+    # running indicator without pretending we know which model was called.
+    for query in (_LIVE_USAGE, _LIVE_ROUTES):
+        rows = _state_row(home, query + ' ORDER BY measured DESC, seen DESC', now, many=True)
+        if rows is not None:
+            break
+    if rows is None:
+        ids = _state_row(home, _LIVE_SESSIONS + ' SELECT root, id FROM live', now, many=True)
+        if ids is None:
+            ids = _state_row(home, 'SELECT conversation_id, conversation_id FROM session_turn_leases '
+                             "WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer')", now, many=True)
+        rows = [(root, sid, '', '', 0, 0) for root, sid in ids or ()]
+    chains = defaultdict(set)
+    routes = {}
+    for root, sid, provider, model, _, _ in rows:
+        chains[root].add(sid)
+        if isinstance(model, str) and model.strip() and root not in routes:
+            routes[root] = {'provider': provider.strip() if isinstance(provider, str) else '',
+                            'model': model.strip()}
+    return chains, routes
+
+
+def _activity_snapshot():
     homes, _ = _profile_homes()
     now = time.time()
-    # SQLite also sorts malformed text values above every numeric timestamp.
     query = """SELECT 1 FROM session_turn_leases
                WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer') LIMIT 1"""
     running = [name for name, home in homes.items() if _state_row(home, query, now)]
-    current = {}
+    current, turns = {}, []
     for name in running:
-        route = _current_route(homes[name], now)
-        if route:
-            current[name] = route
-    return {"running": running, "current": current}
+        chains, routes = _profile_turns(homes[name], now)
+        if routes:
+            current[name] = next(iter(routes.values()))
+        turns.extend((name, sessions, routes.get(root, {})) for root, sessions in chains.items())
+    result = {'running': running, 'current': current}
+    if turns:
+        result['assignments'] = account_pool.live_assignments(_hermes_root(), homes, turns, now)
+    return result
 
 
-# The live conversation's sessions: the leased root plus compression continuations (a compressed
-# session hands its turn to a child; forks and subagents are separate conversations).
-_LIVE_SESSIONS = """
-    WITH RECURSIVE live(id) AS (
-        SELECT conversation_id FROM session_turn_leases
-        WHERE expires_at > ? AND typeof(expires_at) IN ('real', 'integer')
-        UNION
-        SELECT s.id FROM sessions s JOIN live l ON s.parent_session_id = l.id
-        JOIN sessions p ON p.id = l.id WHERE p.end_reason = 'compression'
-    )"""
-_CURRENT_FROM_USAGE = _LIVE_SESSIONS + """
-    SELECT u.billing_provider, u.model FROM session_model_usage u JOIN live l ON u.session_id = l.id
-    WHERE u.task = '' AND u.model != '' ORDER BY u.last_seen DESC LIMIT 1"""
-_CURRENT_FROM_SESSION = _LIVE_SESSIONS + """
-    SELECT s.billing_provider, s.model FROM sessions s JOIN live l ON s.id = l.id
-    WHERE s.model IS NOT NULL AND s.model != ''
-    ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC LIMIT 1"""
-
-
-def _current_route(home: Path, now: float) -> Optional[dict]:
-    for query in (_CURRENT_FROM_USAGE, _CURRENT_FROM_SESSION):
-        row = _state_row(home, query, now)
-        if row and isinstance(row[1], str) and row[1].strip():
-            return {"provider": row[0].strip() if isinstance(row[0], str) else "", "model": row[1].strip()}
-    return None
+@router.get("/activity")
+def get_activity():
+    """The board and account rows consume one live snapshot, not two polling clocks."""
+    return _activity_snapshot()
 
 
 def _pool_backend(*, required=False):
@@ -786,12 +808,7 @@ def set_account_alias(body: dict = Body(...)):
 
 @router.get('/account-pool')
 def get_account_pool():
-    homes, _ = _profile_homes()
-    now = time.time()
-    live = defaultdict(set)
-    for name, home in homes.items():
-        for (sid,) in _state_row(home, _LIVE_SESSIONS + ' SELECT id FROM live', now, many=True) or ():
-            live[name].add(sid)
+    live = _activity_snapshot().get('assignments', [])
     root = _hermes_root()
     try:
         api = _pool_backend()

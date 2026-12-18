@@ -1186,17 +1186,20 @@ function createAgentModelApp(env) {
       const poll = async () => {
         if (!active) return
         // A slow request has already missed a poll. Expire the old result rather than queue another.
-        if (pending) { setActivity({ running: new Set(), current: {} }); return }
+        if (pending) { setActivity({ running: new Set(), current: {}, assignments: [] }); return }
         pending = true
         let names = []
         let current = {}
+        let assignments = []
         try {
           const res = await request('/activity')
           if (Array.isArray(res.running)) names = res.running
+          // Older backends only provide the account mapping in the inventory.
+          assignments = Array.isArray(res.assignments) ? res.assignments : (names.length ? null : [])
           if (res.current && typeof res.current === 'object') current = res.current
         } catch (_e) { /* optional on older backends; clear stale rings silently */ }
         pending = false
-        if (active) setActivity({ running: new Set(names), current })
+        if (active) setActivity({ running: new Set(names), current, assignments })
       }
       // Skip a setup that React Strict Mode immediately cleans up.
       Promise.resolve().then(poll)
@@ -1333,7 +1336,17 @@ function createAgentModelApp(env) {
       h('span', null, '24h ', h('strong', null, day.short)), h('span', null, '7d ', h('strong', null, week.short)))
   }
 
-  function AccountQuota({ name, quota }) {
+  // The five-second activity poll already re-renders the board. No per-row timer.
+  function resetCountdown(ts, weekly) {
+    const seconds = ts - Date.now() / 1000
+    if (seconds <= 0) return 'Reset due'
+    const units = Math.ceil(seconds / (weekly ? 3600 : 60))
+    return weekly ? `Resets in ${Math.floor(units / 24)}d ${units % 24}h`
+      : `Resets in ${Math.floor(units / 60)}h ${units % 60}m`
+  }
+
+  function AccountQuota({ weekly = false, quota }) {
+    const name = weekly ? 'Weekly left' : 'Session left'
     const left = Number.isFinite(quota?.remaining) ? Math.max(0, Math.min(100, quota.remaining)) : null
     // Shift from green through amber to red as the remaining quota falls.
     const ink = left === null ? undefined : left >= 50
@@ -1345,7 +1358,7 @@ function createAgentModelApp(env) {
       left !== null ? h('span', { className: 'bm-meter', role: 'progressbar', 'aria-label': name,
         'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': left },
         h('span', { style: { width: left + '%' } })) : null,
-      quota?.reset_at ? h('small', { className: 'bm-muted' }, 'Resets ', resetText(quota.reset_at)) : null)
+      Number.isFinite(quota?.reset_at) ? h('small', { className: 'bm-muted' }, resetCountdown(quota.reset_at, weekly)) : null)
   }
 
   const accountKey = row => row.provider + ':' + row.id
@@ -1368,7 +1381,7 @@ function createAgentModelApp(env) {
       error ? h('p', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null))
   }
 
-  function AccountPool({ bots }) {
+  function AccountPool({ bots, assignments }) {
     const [hidden, setHidden] = useState(() => {
       const keys = readPreference('hiddenAccounts', [])
       return new Set(Array.isArray(keys) ? keys : [])
@@ -1439,6 +1452,20 @@ function createAgentModelApp(env) {
     }, [load])
     const count = data?.accounts.filter(row => hidden.has(accountKey(row))).length
     const identities = new Map(bots.map(b => [b.name, b.bot_title || b.display_name || b.name]))
+    const active = new Map()
+    const unconfirmed = []
+    const known = new Set(data?.accounts.map(accountKey))
+    for (const item of assignments || []) {
+      const key = accountKey(item)
+      if (!item.id || !known.has(key)) unconfirmed.push(item)
+      else {
+        if (!active.has(key)) active.set(key, [])
+        active.get(key).push(item)
+      }
+    }
+    const runningBot = b => h('small', { key: JSON.stringify([b.name, b.provider, b.model, b.id]) },
+      (identities.get(b.name) || b.name) + ' · ' + b.model,
+      b.inferred ? h('span', { className: 'bm-muted', title: 'Only one account in this agent’s provider pool; not confirmed by the tracker.' }, ' (inferred)') : null)
     return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Pool' },
       h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Pool'),
         h('div', { className: 'bm-card-tools' },
@@ -1453,6 +1480,9 @@ function createAgentModelApp(env) {
             const key = accountKey(row)
             const masked = hidden.has(key)
             if (masked && !reveal) return null
+            const running = assignments == null ? row.bots || [] : active.get(key) || []
+            const status = row.status === 'Available' || row.status === 'Active'
+              ? (running.length ? 'Active' : 'Available') : row.status
             const name = row.alias || row.label
             const eye = (masked ? 'Show ' : 'Hide ') + name
             const action = row.status === 'Parked' ? 'Unpark' : 'Park'
@@ -1463,12 +1493,11 @@ function createAgentModelApp(env) {
                   h('strong', null, name),
                   h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M4 16L16 4a3 3 0 0 1 4 4L8 20l-5 1zM14 6l4 4' }))),
-                h('span', { className: 'bm-pool-status', 'data-status': row.status }, row.status),
+                h('span', { className: 'bm-pool-status', 'data-status': status }, status),
                 h(AccountTokens, { tokens: row.tokens }),
                 row.reason || row.cooldown_until ? h('small', { className: 'bm-muted' }, row.reason || ('Retry after ' + resetText(row.cooldown_until))) : null),
-              h(AccountQuota, { name: 'Session left', quota: row.session }), h(AccountQuota, { name: 'Weekly left', quota: row.weekly }),
-              h('div', { className: 'bm-pool-bots' }, row.bots.map(b =>
-                h('small', { key: b.name + ':' + b.model }, (identities.get(b.name) || b.name) + ' · ' + b.model))),
+              h(AccountQuota, { quota: row.session }), h(AccountQuota, { weekly: true, quota: row.weekly }),
+              h('div', { className: 'bm-pool-bots' }, running.map(runningBot)),
               h('div', { className: 'bm-pool-actions' },
                 h(Btn, { disabled: !data.management || busy, title: data.management_note || action,
                   onClick: () => change(row), 'aria-label': action + ' ' + name }, action),
@@ -1481,6 +1510,8 @@ function createAgentModelApp(env) {
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7' })))))
           })),
+      data && unconfirmed.length ? h('div', { className: 'bm-pool-unconfirmed' },
+        h('small', { className: 'bm-muted' }, 'Account unconfirmed'), unconfirmed.map(runningBot)) : null,
       renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
         onSave: alias => change(renaming, 'alias', alias) }) : null,
       deleting ? h(Modal, {
@@ -1763,7 +1794,7 @@ function createAgentModelApp(env) {
             ', so some actions (like creating a rule by dropping a bot on empty space) fail. Restart the Hermes gateway / dashboard (or quit and reopen Hermes Desktop) to load the update.')
         : null,
       body,
-      state ? h(AccountPool, { bots: state.bots }) : null,
+      state ? h(AccountPool, { bots: state.bots, assignments: activity.assignments }) : null,
       editor ? h(RuleEditor, { rule: editor.rule, onSave: saveRule, onClose: () => setEditor(null) }) : null,
       confirm ? h(Modal, {
         title: 'Delete rule \u201C' + confirm.name + '\u201D?',
@@ -2054,6 +2085,8 @@ const AGENT_MODEL_CSS = `
   background: linear-gradient(90deg, color-mix(in srgb, currentColor 85%, transparent) calc(100% - 18px), currentColor calc(100% - 3px), var(--tip)); }
 .bm-meter > span::after { content: ''; position: absolute; right: 0; width: min(14px,100%); height: 100%; border-radius: inherit; box-shadow: 5px 0 9px -2px color-mix(in srgb, var(--ink) 35%, transparent); }
 @media (prefers-reduced-motion: no-preference) { .bm-meter > span { transition: width 320ms ease-out; } }
+.bm-pool-row .bm-pool-bots { display: grid; gap: 3px; }
+.bm-pool-unconfirmed { display: flex; gap: 4px 14px; flex-wrap: wrap; overflow-wrap: anywhere; margin-top: 6px; }
 .bm-pool-status { padding: 0 5px; border: 1px solid var(--bm-border); border-radius: 10px; font-size: 11px; color: var(--bm-muted); }
 .bm-pool-status[data-status="Active"] { color: var(--bm-ok-c); }
 .bm-pool-status[data-status="Rate-Limited"] { color: var(--bm-warn-c); }
@@ -2061,7 +2094,7 @@ const AGENT_MODEL_CSS = `
   .bm-pool-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
   .bm-pool-row .bm-pool-actions { grid-column: 2; grid-row: 1; justify-content: flex-end; }
   .bm-pool-bots { grid-column: 1 / -1; }
-  .bm-pool-bots:empty { display: none; }
+  .bm-pool-row .bm-pool-bots:empty { display: none; }
 }
 @container (max-width: 300px) {
   .bm-pool-identity, .bm-pool-row .bm-pool-actions { grid-column: 1 / -1; grid-row: auto; }

@@ -174,22 +174,69 @@ def rank_accounts(accounts, now):
     return sorted(accounts, key=key)
 
 
-def _tracked_bots(root, live, now):
-    data = _json(root / 'account-pool-sessions.json', 8 << 20).get('sessions')
-    by_account = {}
-    if not isinstance(data, dict):
-        return by_account
-    for record in data.values():
+def _pool_ids(home, provider):
+    """Effective persisted IDs only: never load, select or rotate a credential."""
+    try:
+        from hermes_cli.auth import read_credential_pool
+        with home_scope(home):
+            entries = read_credential_pool(provider)
+            return {r['id'] for r in entries if isinstance(r, dict) and isinstance(r.get('id'), str)
+                    and ENTRY_ID.fullmatch(r['id'])}
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return set()
+
+
+def live_assignments(root, homes, turns, now):
+    """Prefer a recent tracker match. Never guess from priority or model alone."""
+    records = _json(root / 'account-pool-sessions.json', 8 << 20).get('sessions')
+    latest = {}
+    for record in records.values() if isinstance(records, dict) else ():
         if not isinstance(record, dict):
             continue
-        bot, session, provider, account, model = (record.get(k) for k in
-                                                   ('profile', 'session_id', 'provider', 'account_id', 'model'))
+        bot, session, provider, account = (record.get(k) for k in
+                                           ('profile', 'session_id', 'provider', 'account_id'))
         last = number(record.get('last_seen'))
-        if (not all(isinstance(v, str) and v for v in (bot, session, provider, account, model))
-                or last is None or not now - 1800 <= last <= now + 30 or session not in live.get(bot, ())):
+        if (not all(isinstance(v, str) and v for v in (bot, session, provider, account))
+                or last is None or not now - 1800 <= last <= now + 30):
             continue
-        by_account.setdefault((provider, account), set()).add((bot, model[:256]))
-    return {k: [{'name': b, 'model': m} for b, m in sorted(pairs)] for k, pairs in by_account.items()}
+        key = (bot, session)
+        if key not in latest or last > latest[key]['last_seen']:
+            latest[key] = record
+
+    pool_ids = {}
+    def ids(home, provider):
+        if (home, provider) not in pool_ids:
+            pool_ids[home, provider] = _pool_ids(home, provider)
+        return pool_ids[home, provider]
+
+    assigned = {}
+    for name, sessions, route in turns:
+        record = max((latest[name, sid] for sid in sessions if (name, sid) in latest),
+                     key=lambda r: r['last_seen'], default={})
+        provider = route.get('provider') or record.get('provider', '')
+        model = route.get('model') or record.get('model')
+        if not isinstance(model, str) or not model:
+            continue
+        entry_id = None
+        inferred = False
+        if PROVIDER.fullmatch(provider):
+            shared = ids(root, provider)
+            if record.get('provider') == provider:
+                if record['account_id'] in shared:
+                    entry_id = record['account_id']
+            elif shared:
+                # Kanban and newly started turns can lack post-request tracking.
+                # Respect local profile pools; don't infer from a lone *available*
+                # login in a multi-account pool (active leases can be parked).
+                effective = ids(homes[name], provider)
+                if len(effective) == 1 and effective <= shared:
+                    entry_id = next(iter(effective))
+                    inferred = True
+        key = (name, provider, entry_id, model)
+        if key not in assigned or not inferred:
+            assigned[key] = {'name': name, 'provider': provider, 'id': entry_id,
+                             'model': model[:256], 'inferred': inferred}
+    return list(assigned.values())
 
 
 def _quota_for_entry(entry, now, requests, *, model=None):
@@ -382,7 +429,13 @@ def inventory(root, live, api, block=None):
     from hermes_cli.auth import read_credential_pool
 
     now = time.time()
-    active = _tracked_bots(root, live, now)
+    active = {}
+    for item in live:
+        if item['id']:
+            bot = {'name': item['name'], 'model': item['model']}
+            if item['inferred']:
+                bot['inferred'] = True
+            active.setdefault((item['provider'], item['id']), []).append(bot)
     tokens = _account_tokens(root, now)
     matched = {}
     meta = _json(root / 'account-pool-parking.json', 1 << 20).get('parked', [])

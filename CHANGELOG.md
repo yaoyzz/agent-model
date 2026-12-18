@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Count down to session and weekly resets instead of displaying dates.
+- Synchronize live account and model badges with running agent cards. Distinguish single-account inferences from confirmed tracker matches and show unresolved models separately.
+
 - Rename or reset shared account display names without changing tracker labels or logins.
 - Show per-account 24h and 7d input + output tokens in compact units. Remaining quota bars shift from green through amber to red.
 

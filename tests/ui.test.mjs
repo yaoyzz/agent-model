@@ -586,6 +586,58 @@ test('Model Configuration starts with a thin Unassigned rail and independently c
   assert.ok(rule.classList.contains('bm-folded'))
 })
 
+test('reset countdowns use session hours/minutes and weekly days/hours, refreshing as time passes', async t => {
+  const backend = makeBackend()
+  const start = 1900000000
+  let now = start
+  t.mock.method(Date, 'now', () => now * 1000)
+  let tick
+  const interval = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms === 5000) { tick = fn; return 5000 }
+    return interval(fn, ms)
+  })
+  backend.accounts = () => ({ accounts: [{ id: 'test', provider: 'anthropic', label: 'Work', bots: [],
+    weekly: { remaining: 75, reset_at: start + 2 * 86400 + 3 * 3600 },
+    session: { remaining: 60, reset_at: start + 3600 + 7 * 60 } }] })
+  const page = await mount(t, backend)
+  const resets = () => [...page.querySelectorAll('.bm-pool-quota small')].map(e => e.textContent)
+  assert.deepEqual(resets(), ['Resets in 1h 7m', 'Resets in 2d 3h'])
+  now += 3600
+  await act(async () => tick())
+  assert.deepEqual(resets(), ['Resets in 0h 7m', 'Resets in 2d 2h'])
+  now += 7 * 60
+  await act(async () => tick())
+  assert.equal(resets()[0], 'Reset due')
+  assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 1)
+})
+
+test('account assignments follow the same poll as running agents, even without tracker attribution', async t => {
+  const backend = makeBackend()
+  let tick
+  const timer = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms === 5000) { tick = fn; return 5000 }
+    return timer(fn, ms)
+  })
+  const live = { name: 'alpha', provider: 'anthropic', model: 'actual-model', id: 'a', inferred: true }
+  backend.activity = () => ({ running: ['alpha'], current: { alpha: live }, assignments: [live] })
+  backend.accounts = () => ({ accounts: [{ provider: 'anthropic', id: 'a', label: 'Work', status: 'Available', bots: [] }] })
+  const page = await mount(t, backend)
+  const pool = page.querySelector('.bm-pool')
+  const row = pool.querySelector('.bm-pool-row')
+  assert.match(row.textContent, /Active.*Alpha Bot.*actual-model/s)
+  assert.match(row.querySelector('.bm-pool-bots').textContent, /inferred/i)
+  live.id = null
+  await act(async () => tick())
+  assert.doesNotMatch(row.textContent, /Active|Alpha Bot/)
+  assert.match(pool.textContent, /Account unconfirmed.*Alpha Bot.*actual-model/s)
+  backend.activity = () => ({ running: [], current: {} })
+  await act(async () => tick())
+  assert.doesNotMatch(pool.textContent, /Alpha Bot|actual-model|unconfirmed/)
+  assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 1)
+})
+
 test('account pool is below the board and park/unpark updates without changing rules', async t => {
   const backend = makeBackend()
   let parked = false

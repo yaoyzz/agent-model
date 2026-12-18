@@ -89,7 +89,9 @@
       if (path === '/account-pool/park') accounts = accounts.map(a => a.id === body.id
         ? { ...a, status: body.parked ? 'Parked' : 'Available' } : a)
       if (path.startsWith('/account-pool/')) return { ok: true }
-      if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL } }
+      if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL, 'blocker-resolver': OPUS },
+        assignments: [{ name: 'planner', ...SOL, id: 'preview0' },
+          { name: 'blocker-resolver', ...OPUS, id: 'preview1', inferred: true }] }
       if (path === '/reorder') {
         rules = body.order.map(id => rules.find(r => r.id === id)).filter(Boolean)
         return { state: state(), applied: [] }

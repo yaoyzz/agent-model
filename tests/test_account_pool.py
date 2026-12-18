@@ -268,6 +268,61 @@ class PoolApiTests(unittest.TestCase):
         path.write_text('{bad', encoding='utf-8')
         self.assertIsNone(inventory()['openrouter', 'a'])
 
+    def test_live_assignments_without_tracker_and_after_compression(self):
+        import json
+        now = time.time()
+        profile = self.home / 'profiles' / 'worker'
+        profile.mkdir(parents=True)
+        (profile / 'config.yaml').write_text('{}', encoding='utf-8')
+        def save_pool(ids):
+            auth.write_credential_pool('openrouter', [
+                {'id': ident, 'label': 'same', 'source': 'manual', 'access_token': 'fixture-' + ident}
+                for ident in ids])
+        save_pool(['single'])
+        with closing(sqlite3.connect(profile / 'state.db')) as db, db:
+            db.executescript("""
+                CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL);
+                CREATE TABLE sessions(id TEXT, parent_session_id TEXT, end_reason TEXT, billing_provider TEXT,
+                                      model TEXT, started_at REAL, last_activity_at REAL);
+                CREATE TABLE session_model_usage(session_id TEXT, billing_provider TEXT, model TEXT,
+                                                 task TEXT, last_seen REAL);
+                INSERT INTO sessions VALUES ('root', NULL, 'compression', 'old', 'old-model', 1, 1),
+                    ('child', 'root', NULL, 'old', 'old-model', 2, 2),
+                    ('fork', 'child', NULL, 'other', 'not-live', 3, 3),
+                    ('second', NULL, NULL, 'openrouter', 'other-model', 4, 4);
+                INSERT INTO session_model_usage VALUES ('child', 'openrouter', 'live-model', '', 5),
+                    ('child', 'openrouter', 'ignore-aux', 'summary', 6);
+            """)
+            db.executemany('INSERT INTO session_turn_leases VALUES (?, ?)', [('root', now+60), ('second', now+60)])
+        def active():
+            result = self.client.get('/activity').json()
+            self.assertEqual(result['current']['worker']['model'], 'live-model')
+            return {a['model']: a for a in result['assignments']}
+        def inventory():
+            return {a['id']: a for a in self.client.get('/account-pool').json()['accounts']}
+        self.assertEqual(set(active()), {'live-model', 'other-model'})
+        self.assertEqual(active()['live-model']['id'], 'single')
+        self.assertTrue(active()['live-model']['inferred'])
+        self.assertEqual(inventory()['single']['status'], 'Active')
+        self.assertEqual([b['model'] for b in inventory()['single']['bots']], ['live-model', 'other-model'])
+        save_pool(['single', 'another'])
+        self.assertIsNone(active()['live-model']['id'])
+        self.assertFalse(any(a['bots'] for a in inventory().values()))
+        def record(sid, ident, ts):
+            return dict(session_id=sid, account_id=ident, profile='worker', provider='openrouter',
+                        last_seen=ts, model='before-switch')
+        (self.home / 'account-pool-sessions.json').write_text(json.dumps({'sessions': {
+            'a': record('root', 'single', now-30), 'b': record('child', 'another', now-5),
+            'c': record('fork', 'single', now), 'd': record('second', 'single', now-3600)}}), encoding='utf-8')
+        self.assertEqual(active()['live-model']['id'], 'another')
+        self.assertIsNone(active()['other-model']['id'])
+        self.assertEqual(inventory()['another']['bots'], [{'name': 'worker', 'model': 'live-model'}])
+        self.assertEqual(inventory()['single']['bots'], [])
+        with closing(sqlite3.connect(profile / 'state.db')) as db, db:
+            db.execute('DELETE FROM session_turn_leases')
+        self.assertEqual(self.client.get('/activity').json()['running'], [])
+        self.assertFalse(any(a['bots'] for a in inventory().values()))
+
     def test_running_turn_is_joined_by_exact_pool_entry_id_and_model(self):
         import json
         now = time.time()
