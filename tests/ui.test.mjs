@@ -68,6 +68,9 @@ function makeBackend() {
     if (path.startsWith('/state')) return backend.slowState ? new Promise(r => setTimeout(() => r(state()), 150)) : state()
     if (path === '/activity') return backend.activity()
     if (path === '/usage/all') return backend.usage()
+    if (path === '/account-pool') return backend.accounts()
+    if (path === '/account-pool/park') return backend.park(body)
+    if (path.startsWith('/account-pool/signin/')) return backend.signin(path, body)
     if (path === '/assign') {
       rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
       const rule = rules.find(r => r.id === body.rule_id)
@@ -117,6 +120,7 @@ function makeBackend() {
     throw new Error('404: {"detail":"no route ' + path + '"}')
   }
   const backend = { calls, handle, snapshot: s => s, activity: () => ({ running: ['alpha'], current: { alpha: SOL } }), slowState: false, backendVersion: VERSION }
+  backend.accounts = () => ({ accounts: [], signin: [], management: false })
   backend.usage = () => ({ usage: {
     alpha: { last_7_days: 84210, total: 1320865 },
     default: { last_7_days: 0, total: 999 },
@@ -545,6 +549,88 @@ async function mount(t, backend, { usage = false } = {}) {
   return container
 }
 
+test('account pool is below the board and park/unpark updates without changing rules', async t => {
+  const backend = makeBackend()
+  let parked = false
+  backend.accounts = () => ({ management: true, rotation: 'scheduled', signin: [], accounts: [
+    { id: '123abc', label: 'Personal', provider: 'openai-codex', login: 'oauth', status: parked ? 'Parked' : 'Active',
+      weekly: { remaining: 72, reset_at: 1900000000 }, session: { remaining: 40, reset_at: 1900000010 },
+      bots: [{ name: 'alpha', model: 'gpt-6.2-sol' }] }
+  ] })
+  backend.park = body => {
+    assert.equal(body.id, '123abc')
+    assert.equal(body.provider, 'openai-codex')
+    parked = body.parked
+    return { ok: true }
+  }
+  const page = await mount(t, backend)
+  const pool = page.querySelector('section[aria-label="Account Pool"]')
+  assert.ok(pool && page.querySelector('.bm-body').nextElementSibling === pool)
+  await waitFor(() => pool.textContent.includes('72%'), 'weekly remaining')
+  assert.match(pool.textContent, /Personal.*openai-codex.*oauth.*Active.*72%.*40%.*Alpha Bot.*gpt-6\.2-sol/s)
+  const button = name => [...pool.querySelectorAll('button')].find(b => b.textContent === name)
+  await act(async () => button('Park').click())
+  await waitFor(() => button('Unpark'), 'unpark button')
+  assert.match(pool.textContent, /Parked/)
+  await act(async () => button('Unpark').click())
+  await waitFor(() => button('Park'), 'park button')
+  assert.ok(card(page, 'Smart'))
+})
+
+test('account pool polls without overlap and reflects a new backend ranking', async t => {
+  const backend = makeBackend()
+  let tick
+  let resolve
+  const realInterval = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms === 15000) { tick = fn; return 1 }
+    return realInterval(fn, ms)
+  })
+  t.mock.getter(document, 'hidden', () => false)
+  const account = label => ({ id: label, label, login: 'oauth', provider: 'openai-codex', status: 'Available',
+    weekly: null, session: null, bots: [] })
+  backend.accounts = () => ({ accounts: ['First', 'Second'].map(account), signin: [], management: true })
+  const page = await mount(t, backend)
+  const names = () => [...page.querySelectorAll('.bm-pool-identity strong')].map(e => e.textContent)
+  await waitFor(() => names().length === 2, 'account rows')
+  assert.deepEqual(names(), ['First', 'Second'])
+  backend.accounts = () => new Promise(r => { resolve = r })
+  await act(async () => { tick(); tick() })
+  assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 2)
+  await act(async () => resolve({ accounts: ['Second', 'First'].map(account), signin: [], management: true }))
+  assert.deepEqual(names(), ['Second', 'First'])
+})
+
+test('Add Account completes through provider OAuth without storing authorization data', async t => {
+  const backend = makeBackend()
+  let saved = false
+  backend.accounts = () => ({ management: true, signin: [{ provider: 'anthropic', methods: ['code'] }], accounts: saved ? [
+    { id: 'new', label: 'New account', provider: 'anthropic', login: 'oauth', status: 'Available', bots: [] }
+  ] : [] })
+  backend.signin = (path, body) => {
+    if (path.endsWith('/start')) {
+      assert.deepEqual(body, { provider: 'anthropic', method: 'code', label: 'user@example.test' })
+      return { kind: 'code', flow: 'signin-session', url: 'https://claude.ai/oauth/authorize?state=test' }
+    }
+    assert.ok(path.endsWith('/step'))
+    assert.deepEqual(body, { flow: 'signin-session', code: 'one-time-code#test' })
+    saved = true
+    return { status: 'done' }
+  }
+  const page = await mount(t, backend)
+  const button = text => [...page.querySelectorAll('button')].find(el => el.textContent === text || el.textContent === '+' + text)
+  await act(async () => button('Add Account').click())
+  const dialog = page.querySelector('[role="dialog"]')
+  await act(async () => setValue(dialog.querySelector('input[type="email"]'), 'user@example.test'))
+  await act(async () => button('Start sign-in').click())
+  assert.equal(dialog.querySelector('a').rel, 'noopener noreferrer')
+  await act(async () => setValue(dialog.querySelector('input[type="password"]'), 'one-time-code#test'))
+  await act(async () => button('Verify code').click())
+  await waitFor(() => page.querySelector('.bm-pool-identity')?.textContent.includes('New account'), 'saved account from backend')
+  assert.equal(page.querySelector('[role="dialog"]'), null)
+  assert.equal(window.localStorage.length, 0)
+})
+
 test('membership lists place every live bot once, preserving order and ignoring stale ids', async t => {
   const backend = makeBackend()
   backend.activity = () => ({ running: [] })
@@ -700,10 +786,10 @@ test('usage refreshes with visible state polls and manual refresh, never with ac
   const poll = () => act(async () => timers.get(30000)())
   const refresh = () => act(async () => page.querySelector('.bm-refresh').click())
   const row = () => chip(page, 'default').querySelector('.bm-chip-usage')
-  assert.deepEqual([...timers.keys()].sort((a, b) => a - b), [5000, 30000])
+  assert.ok(timers.has(5000) && timers.has(30000), 'board and activity retain their cadences')
   assert.equal(calls(), 1, 'loaded with the board')
-  await act(async () => timers.get(5000)())
-  assert.equal(calls(), 1, 'activity ticks do not fetch usage')
+  await act(async () => { timers.get(5000)(); timers.get(15000)() })
+  assert.equal(calls(), 1, 'activity and account pool ticks do not fetch usage')
   let resolve
   backend.usage = () => new Promise(r => { resolve = r })
   await poll()

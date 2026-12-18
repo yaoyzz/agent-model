@@ -4,7 +4,7 @@
 
 A Hermes Agent plugin for managing **which model each bot uses** without editing bots one by one.
 
-> **New in 0.8.0:**
+> **New in 0.9.0:**
 > - Running agents are listed first, then the busiest agents over the last seven days.
 > - Click the chart icon next to **Filter bots** to show token counts on every agent card (7 days above total). Hover over a card for the labelled, exact counts.
 > - A running agent shows the model it is using right now.
@@ -40,6 +40,14 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 - **Order:** in every rule card and in *Unassigned*, running agents come first, then the rest by seven-day token usage, most first. Agents with equal or unknown counts keep board order.
 - **Current model:** a running agent shows the model its live turn is on, marked with a green dot. This can differ from the rule after a fallback or a session `/model` switch. It is read from the leased conversation in the profile's `state.db`, including continuations after compression, and the latest main-turn model wins. The tooltip lists the running model and the configured default. When no model is recorded yet, the card shows the default.
 - **Token usage** is loaded with the board in one request that reads each profile’s local `state.db`. The chart icon next to **Filter bots** shows or hides the counts on the cards; desktop and the web dashboard each remember the choice on this device. A card shows two bare numbers, the seven-day count above the total, using `k` for thousands, `m` for millions, `b` for billions and `t` for trillions. Hovering over or focusing the card shows a small panel with the labels and exact numbers. Agents are ranked by usage whether or not the counts are shown. Counts are **input + output tokens** for recorded sessions. As in Hermes analytics, the rolling seven-day count uses the **session start time**, so a session started earlier contributes only to Total. Missing or unreadable history is marked unavailable rather than counted as zero.
+
+## Account Pool
+
+The bottom of the Agent Model page lists the **shared Hermes credential pool** on Desktop and the web dashboard. The list refreshes while visible. Weekly quota is ranked by percentage points remaining per hour until reset; accounts without a weekly reading are ranked separately by session quota. Missing, stale, or already-reset windows show `—` rather than an estimated balance. Live quota windows are currently read for Anthropic and Codex OAuth accounts. An active bot appears with its actual model when the Account Pool tracker can match its account ID to a running Hermes turn.
+
+For management, install and enable [hermes-account-pool](https://github.com/roqianjas/hermes-account-pool) 4.x. **Add Account** uses its existing Hermes OAuth flow for Anthropic and Codex. For other providers, add credentials in the terminal with `hermes auth add <provider>`; the dashboard never asks for a provider password or API key. **Park** keeps the login in Hermes and takes it out of future rotation. Unpark restores eligibility without clearing known model cooldowns. The last working account for a provider cannot be parked.
+
+For quota-based rotation when the dashboard is closed, use the companion's opt-in `hermes account <provider> setup --timer` and `fill_first` strategy (see its setup guide). The timer owns credential ordering; Hermes selects credentials per provider and model and skips ineligible entries. Agent Model only reads the pool during refreshes: it does not start another timer, change a bot's model, or restart a bot to switch its account. A profile with its own private pool is outside this shared pool's management scope.
 
 ## Features
 

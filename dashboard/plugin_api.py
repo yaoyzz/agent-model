@@ -39,6 +39,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
@@ -71,20 +72,20 @@ def _read_version() -> str:
 PLUGIN_VERSION = _read_version()
 
 
-def _load_core():
+def _load_core(filename="agent_model_core.py"):
     # The dashboard imports this file by path, so its sibling is not on sys.path.
-    path = Path(__file__).with_name("agent_model_core.py")
+    path = Path(__file__).with_name(filename)
     try:
         stamp = path.stat().st_mtime_ns
     except OSError:
         stamp = 0
     # Keyed by mtime so a re-imported (updated) plugin_api never reuses a stale core.
-    name = f"hermes_plugin_agent_model_core_{stamp}"
+    name = f"hermes_plugin_{path.stem}_{stamp}"
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise ImportError("agent-model: agent_model_core.py is missing next to plugin_api.py")
+        raise ImportError(f"agent-model: {filename} is missing next to plugin_api.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -92,6 +93,7 @@ def _load_core():
 
 
 core = _load_core()
+account_pool = _load_core("account_pool.py")
 
 
 # --------------------------------------------------------------------------------------------
@@ -590,8 +592,8 @@ def get_state(wait: bool = Query(False, description="Wait for provider catalogs 
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-def _state_row(home: Path, query: str, timestamp: float) -> Optional[tuple]:
-    """Read one aggregate without opening a Hermes store (which can migrate a database)."""
+def _state_row(home: Path, query: str, timestamp: float, *, many: bool = False):
+    """Read a bounded query without opening a Hermes store (which can migrate a database)."""
     db = home / "state.db"
     try:
         wal, shm = home / "state.db-wal", home / "state.db-shm"
@@ -606,7 +608,8 @@ def _state_row(home: Path, query: str, timestamp: float) -> Optional[tuple]:
         if not wal.is_file():
             uri += "&immutable=1"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as conn:
-            return conn.execute(query, (timestamp,)).fetchone()
+            result = conn.execute(query, (timestamp,))
+            return result.fetchall() if many else result.fetchone()
     except (sqlite3.Error, OSError):
         return None
 
@@ -687,6 +690,127 @@ def _current_route(home: Path, now: float) -> Optional[dict]:
         if row and isinstance(row[1], str) and row[1].strip():
             return {"provider": row[0].strip() if isinstance(row[0], str) else "", "model": row[1].strip()}
     return None
+
+
+def _pool_backend(*, required=False):
+    try:
+        api = account_pool.companion(_hermes_root())
+    except (Exception, SystemExit):
+        api = None
+    if api is None and required:
+        raise HTTPException(503, 'Enable the Hermes account-pool plugin (4.x) to manage accounts.')
+    return api
+
+
+@router.get('/account-pool')
+def get_account_pool():
+    homes, _ = _profile_homes()
+    now = time.time()
+    live = defaultdict(set)
+    for name, home in homes.items():
+        for (sid,) in _state_row(home, _LIVE_SESSIONS + ' SELECT id FROM live', now, many=True) or ():
+            live[name].add(sid)
+    try:
+        return account_pool.inventory(_hermes_root(), live, _pool_backend())
+    except (Exception, SystemExit):
+        raise HTTPException(503, 'Could not read the Hermes account pool.') from None
+
+
+@router.post('/account-pool/park')
+def set_account_parked(body: dict = Body(...)):
+    provider, entry_id, parked = (body.get(k) for k in ('provider', 'id', 'parked'))
+    if (not isinstance(provider, str) or not account_pool.PROVIDER.fullmatch(provider)
+            or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
+            or type(parked) is not bool):
+        raise HTTPException(400, 'Choose an account and a parking state.')
+    api = _pool_backend(required=True)
+    try:
+        from hermes_cli.auth import read_credential_pool
+        with account_pool.home_scope(_hermes_root()):
+            if not any(r.get('id') == entry_id for r in read_credential_pool(provider) if isinstance(r, dict)):
+                raise HTTPException(404, 'Account no longer exists.')
+            if parked:
+                result = api.action({'action': 'park', 'provider': provider, 'target': entry_id})
+            else:
+                result = account_pool.unpark(api, provider, entry_id)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(404, 'Account no longer exists.') from None
+        raise HTTPException(409, 'Account state could not be changed. Refresh and try again.') from None
+    except (Exception, SystemExit):
+        raise HTTPException(502, 'Account state could not be changed.') from None
+    if not result.get('ok'):
+        message = 'Parking the last working account for a provider is not allowed.' if (
+            parked and 'last working' in result.get('output', '')) else 'Account state could not be changed. Refresh and try again.'
+        raise HTTPException(409, message)
+    return {'ok': True}
+
+
+@router.post('/account-pool/signin/start')
+def start_account_signin(body: dict = Body(...)):
+    api = _pool_backend(required=True)
+    provider, method, label = (body.get(k) for k in ('provider', 'method', 'label'))
+    options = account_pool.signin_options(api)
+    if not any(provider == o['provider'] and method in o['methods'] for o in options):
+        raise HTTPException(400, 'Choose a supported provider and sign-in method.')
+    if not isinstance(label, str) or not re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[\w-]+", label.strip()) or len(label) > 128:
+        raise HTTPException(400, 'Enter the account email used for sign-in.')
+    try:
+        result = api.signin_start({'mode': 'add', 'provider': provider, 'method': method, 'target': label.strip()})
+        url = account_pool.authorization_url(provider, result.get('url'))
+        fid, kind = result.get('flow'), result.get('kind')
+        if not url or not isinstance(fid, str) or not account_pool.FLOW_ID.fullmatch(fid) or kind not in ('browser', 'device', 'code'):
+            if isinstance(fid, str):
+                api.signin_cancel({'flow': fid})
+            raise ValueError('Unexpected sign-in response')
+        public = {'flow': fid, 'kind': kind, 'url': url}
+        if kind == 'device':
+            code = result.get('user_code')
+            if not isinstance(code, str) or not re.fullmatch(r'[A-Z0-9-]{4,32}', code):
+                api.signin_cancel({'flow': fid})
+                raise ValueError('Missing device code')
+            public['user_code'] = code
+        return public
+    except (Exception, SystemExit):
+        raise HTTPException(502, 'Could not start provider sign-in. Check for an existing sign-in or try the Hermes CLI.') from None
+
+
+def _signin_flow(body):
+    fid = body.get('flow')
+    if not isinstance(fid, str) or not account_pool.FLOW_ID.fullmatch(fid):
+        raise HTTPException(400, 'Invalid sign-in session.')
+    return fid
+
+
+@router.post('/account-pool/signin/step')
+def step_account_signin(body: dict = Body(...)):
+    fid = _signin_flow(body)
+    code = body.get('code', '')
+    # Native Claude OAuth returns code#state. Browser sign-in uses the native local callback;
+    # don't accept callback URLs or forward arbitrary input to the relay.
+    if not isinstance(code, str) or (code and not re.fullmatch(r'[\w.%~+/-]{1,1000}#[\w.%~+/-]{1,512}', code)):
+        raise HTTPException(400, 'Enter the authorization code shown by the provider.')
+    api = _pool_backend(required=True)
+    try:
+        result = api.signin_step({'flow': fid, 'code': code})
+    except (Exception, SystemExit):
+        raise HTTPException(502, 'Could not check the sign-in. Try again.') from None
+    status = result.get('status')
+    if status in ('done', 'pending'):
+        return {'status': status}
+    # Companion errors can include subprocess text. Never pass that text through.
+    return {'status': 'error', 'final': result.get('final') is not False}
+
+
+@router.post('/account-pool/signin/cancel')
+def cancel_account_signin(body: dict = Body(...)):
+    fid = _signin_flow(body)
+    api = _pool_backend(required=True)
+    try:
+        api.signin_cancel({'flow': fid})
+    except (Exception, SystemExit):
+        raise HTTPException(502, 'Could not cancel the sign-in.') from None
+    return {'ok': True}
 
 
 def _fallbacks_of(body: dict) -> Any:
