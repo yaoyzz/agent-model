@@ -188,6 +188,166 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(unrestricted.id, 'id1')
         self.assertEqual(restricted.id, 'id2')
 
+    def test_standalone_priorities_follow_account_config_in_native_pool(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import _identity_id_for, remember_account_usage
+        from agent.credential_pool import PooledCredential, load_pool
+        self.home.joinpath('config.yaml').write_text('plugins:\n  enabled: [agent-model]\n', encoding='utf-8')
+        provider = 'openai-codex'
+        now = datetime.now(timezone.utc)
+        entries = []
+        for i, hours in enumerate((50, 1, 10, 2)):
+            entry = PooledCredential(provider, f'id{i}', f'fixture{i}', 'oauth', i, 'manual', f'fixture-{i}')
+            if i == 1:
+                entry.model_cooldowns = {'restricted': time.time() + 3600}
+                entry.model_cooldown_kinds = {'restricted': 'entitlement'}
+            entries.append(entry.to_dict())
+            snap = AccountUsageSnapshot(provider, 'test', now, windows=(
+                AccountUsageWindow('Weekly', 50, now + timedelta(hours=hours)),))
+            remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, entry))
+        auth.write_credential_pool(provider, entries)
+        before = auth.read_credential_pool(provider)
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            visible = self.client.get('/account-pool').json()['accounts']
+            expected = [r['id'] for r in visible if r['provider'] == provider]
+            self.assertEqual(expected, ['id1', 'id3', 'id2', 'id0'])
+            self.assertEqual(auth.read_credential_pool(provider), before)
+            self.api.account_pool.prioritize_shared()
+            for model, winner in zip(('unrestricted', 'restricted'), expected):
+                choice = load_pool(provider).choose(model=model)
+                assert choice is not None
+                self.assertEqual(choice.id, winner)
+            self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], expected)
+
+    def test_codex_other_model_cooldown_does_not_hide_top_choice(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import _identity_id_for, remember_account_usage
+        from agent.credential_pool import PooledCredential, load_pool
+        provider = 'openai-codex'
+        now = datetime.now(timezone.utc)
+        entries = []
+        for i, hours in enumerate((40, 1)):
+            row = PooledCredential(provider, f'row{i}', f'fixture{i}', 'oauth', i, 'manual', f'fixture-{i}')
+            if i:
+                row.model_cooldowns = {'other': time.time() + 600}
+            entries.append(row.to_dict())
+            snap = AccountUsageSnapshot(provider, 'test', now, windows=(
+                AccountUsageWindow('Weekly', 50, now + timedelta(hours=hours)),))
+            remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, row))
+        auth.write_credential_pool(provider, entries)
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            self.api.account_pool.prioritize_shared('requested')
+        pool = load_pool(provider)
+        for model, expected in [('requested', 'row1'), ('other', 'row0')]:
+            choice = pool.choose(model=model)
+            assert choice is not None
+            self.assertEqual(choice.id, expected)
+
+    def test_account_config_and_selection_share_session_reserve_by_provider(self):
+        pool = self.api.account_pool
+        def row(name, provider, weekly, session, active=True):
+            return {'provider': provider, 'id': name, 'in_rotation': active,
+                    'weekly': {'remaining': weekly, 'reset_at': None},
+                    'session': {'remaining': session, 'reset_at': None}}
+        rows = [row('low', 'openai-codex', 90, 10), row('unrelated', 'anthropic', 80, 75),
+                row('parked', 'openai-codex', 70, 90, False), row('ready', 'openai-codex', 60, 15)]
+        self.assertEqual([r['id'] for r in pool.rank_accounts(rows, 100)],
+                         ['ready', 'unrelated', 'parked', 'low'])
+
+    def test_cold_refresh_reorders_after_hook_returns(self):
+        import threading
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import _identity_id_for, remember_account_usage
+        from agent.credential_pool import PooledCredential
+        provider = 'openai-codex'
+        self.home.joinpath('config.yaml').write_text('plugins:\n  enabled: [agent-model]\n', encoding='utf-8')
+        plugin_dir = self.home / 'plugins' / 'agent-model'
+        plugin_dir.mkdir(parents=True)
+        shutil.copy(PATH.parents[1] / 'plugin.yaml', plugin_dir)
+        entries = [PooledCredential(provider, key, key, 'oauth', i, 'manual', 'fixture-' + key)
+                   for i, key in enumerate(('slow', 'fast'))]
+        auth.write_credential_pool(provider, [e.to_dict() for e in entries])
+        release = threading.Event()
+        applied = threading.Event()
+        def record(name, rows, **kwargs):
+            result = save(name, rows, **kwargs)
+            applied.set()
+            return result
+        def refresh():
+            release.wait(5)
+            now = datetime.now(timezone.utc)
+            for entry, hours in zip(entries, (50, 2)):
+                snap = AccountUsageSnapshot(provider, 'test', now, windows=(
+                    AccountUsageWindow('Weekly', 50, now + timedelta(hours=hours)),))
+                remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, entry))
+        worker = threading.Thread(target=refresh)
+        worker.start()
+        save = auth.write_credential_pool
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[worker]), \
+                patch.object(auth, 'write_credential_pool', side_effect=record):
+            try:
+                self.api.account_pool.prioritize_shared('requested')
+                self.assertFalse(applied.is_set())
+            finally:
+                release.set()
+                worker.join(3)
+            self.assertTrue(applied.wait(3), 'rank the completed refresh without needing a second message')
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['fast', 'slow'])
+
+    def test_unmeasured_account_config_uses_native_priority_not_alphabetical_id(self):
+        provider = 'test-provider'
+        auth.write_credential_pool(provider, [
+            {'id': key, 'label': key, 'source': 'manual', 'priority': i, 'access_token': 'fixture-' + key}
+            for key, i in [('alpha', 1), ('zulu', 0)]])
+        rows = self.client.get('/account-pool').json()['accounts']
+        self.assertEqual([r['id'] for r in rows if r['provider'] == provider], ['zulu', 'alpha'])
+
+    def test_pending_refresh_stops_when_agent_model_is_disabled(self):
+        pool = self.api.account_pool
+        self.home.joinpath('config.yaml').write_text('plugins:\n  enabled: []\n', encoding='utf-8')
+        with patch.object(pool, '_prioritize_provider') as update:
+            pool._after_refresh([], self.home, 'openai-codex')
+        update.assert_not_called()
+
+    def test_warm_refresh_wins_over_stale_foreground_order(self):
+        import threading
+        from agent.credential_pool import PooledCredential
+        pool = self.api.account_pool
+        provider = 'openai-codex'
+        self.home.joinpath('config.yaml').write_text('plugins:\n  enabled: [agent-model]\n', encoding='utf-8')
+        plugin_dir = self.home / 'plugins' / 'agent-model'
+        plugin_dir.mkdir(parents=True)
+        shutil.copy(PATH.parents[1] / 'plugin.yaml', plugin_dir)
+        entries = [PooledCredential(provider, key, key, 'oauth', i, 'manual', 'fixture-' + key)
+                   for i, key in enumerate(('fresh', 'stale'))]
+        auth.write_credential_pool(provider, [e.to_dict() for e in entries])
+        release, finished = threading.Event(), threading.Event()
+        worker = threading.Thread(target=release.wait, args=(5,))
+        worker.start()
+        def reading(entry, now, requests, **kwargs):
+            requests.append({})
+            # Complete the refresh just as the foreground finishes its stale ranking.
+            preferred = 'fresh' if release.is_set() else 'stale'
+            if entry.id == 'stale' and len(requests) == 1 and not release.is_set():
+                release.set()
+                finished.wait(0.5)
+            return {'remaining': 90 if entry.id == preferred else 30, 'reset_at': None}, None, now, False
+        callback = pool._after_refresh
+        def completed(*args):
+            try:
+                callback(*args)
+            finally:
+                finished.set()
+        with patch.object(pool, '_quota_for_entry', side_effect=reading), \
+                patch.object(pool, '_after_refresh', side_effect=completed), \
+                patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[worker]):
+            pool.prioritize_shared('requested')
+            self.assertTrue(finished.wait(3))
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['fresh', 'stale'])
+
     def test_new_conversation_session_reserve(self):
         from types import SimpleNamespace
         pool = self.api.account_pool

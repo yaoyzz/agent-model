@@ -12,7 +12,8 @@ import re
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -176,8 +177,21 @@ def rank_accounts(accounts, now):
             if q is None:
                 continue
             return group, *_window_key(q, now), row['provider'], row['id']
-        return 4, 0, row['provider'], row['id']
-    return sorted(accounts, key=key)
+        # No quota evidence: mirror Hermes' existing order, including ties.
+        return 4, 0, row['provider'], row.get('_priority', 0)
+    ranked = sorted(accounts, key=key)
+    # Apply the reserve to measured, usable slots of the same provider only.
+    # Keep other providers, unknown sessions and unavailable rows in place.
+    slots = {}
+    for i, row in enumerate(ranked):
+        if row.get('in_rotation', True) and row['session']:
+            slots.setdefault(row['provider'], []).append(i)
+    for indices in slots.values():
+        ordered = sorted((ranked[i] for i in indices),
+                         key=lambda r: min(15, r['session']['remaining']), reverse=True)
+        for i, row in zip(indices, ordered):
+            ranked[i] = row
+    return ranked
 
 
 def _pool_ids(home, provider):
@@ -310,13 +324,6 @@ def rank_available(entries, model):
     # With no comparable data keep the companion's existing priority. Never remove
     # a candidate: Hermes owns endpoint filters, retries and the final admission.
     ranked = rank_accounts(usable, now)
-    # Reorder only measured session slots for new picks. At 15% and above
-    # normal quota/hour order wins; below it, prefer more session headroom.
-    # Unknown readings aren't evidence of a better alternative. No parking,
-    # cooldowns or forced migration of an existing conversation.
-    measured = iter(sorted((r for r in ranked if r['session']),
-                           key=lambda r: min(15, r['session']['remaining']), reverse=True))
-    ranked = [next(measured) if r['session'] else r for r in ranked]
     return [r['entry'] for r in ranked + unknown + [r for r in rows if r['exhausted']]]
 
 
@@ -333,19 +340,46 @@ def prioritize_shared(model=None):
     if management_block(root):
         return
     api = companion(root)
-    if api is None:
-        return
     route = load_config_readonly().get('model') or {}
     default = route.get('default') if isinstance(route, dict) else None
     # Other agents and fallback routes can use a different provider from the
     # dashboard owner. Prepare each independently. Native selection still filters
     # the resulting order by the exact requested model and endpoint at pick time.
     for provider in USAGE_PROVIDERS:
-        family = (model or default) if provider == 'anthropic' else None
-        _prioritize_provider(root, api, provider, family)
+        with _priority_locks[provider]:
+            _latest_model[root, provider] = model or default
+            _prioritize_provider(root, api, provider, model or default)
 
 
-def _prioritize_provider(root, api, provider, model):
+# Native usage refreshes run serially in a background worker. A later session
+# can request a different family before that worker completes.
+# Serialize snapshot, ranking and commit even when no companion is enabled.
+# A late refresh must read the order *after* any foreground write, including
+# when the fresh ranking would otherwise be a no-op against the old order.
+_priority_locks = {provider: threading.Lock() for provider in USAGE_PROVIDERS}
+_latest_model = {}
+
+
+def _after_refresh(threads, root, provider):
+    import logging
+    try:
+        for worker in threads:
+            worker.join(timeout=90)
+            if worker.is_alive():
+                return
+        if management_block(root):
+            return
+        from pm.plugins_state import _enabled_from_config, read_home_selection
+        enabled = _enabled_from_config(read_home_selection(root) or {}, root / 'plugins')
+        if any(name == 'agent-model' and tree is not None for name, tree in enabled):
+            with _priority_locks[provider]:
+                model = _latest_model.get((root, provider))
+                _prioritize_provider(root, companion(root), provider, model, refresh=False)
+    except (Exception, SystemExit) as exc:
+        logging.getLogger(__name__).debug('Deferred priority unchanged (%s)', type(exc).__name__)
+
+
+def _prioritize_provider(root, api, provider, model, *, refresh=True):
     from agent.account_usage_cache import refresh_account_usage_entries_async
     from agent.credential_pool import PooledCredential, get_pool_strategy
     from agent.credential_pool_selection import eligible_pool_entries
@@ -360,39 +394,48 @@ def _prioritize_provider(root, api, provider, model):
     candidates = sorted(eligible_pool_entries(entries, model=model), key=lambda e: e.priority)
     if len(candidates) < 2:
         return
-    requests = []
-    now = time.time()
-    cold = [_quota_for_entry(e, now, requests, model=model)[2] is None for e in candidates]
-    if requests:
-        # The native cache throttles refreshes per login. Bound cold-start delay;
-        # the next hook can use any readings that arrive later.
-        threads = refresh_account_usage_entries_async(requests)
-        if any(cold) and threads:
+    if refresh:
+        requests = []
+        now = time.time()
+        cold = [_quota_for_entry(e, now, requests, model=model)[2] is None for e in candidates]
+        threads = refresh_account_usage_entries_async(requests) if requests else []
+        if threads and any(cold):
             threads[0].join(timeout=0.6)
-    with api._exclusive():
-        parks = {p.get('id') for p in api.core._read_parked() if p.get('_provider') == provider}
-        rows = [e for e in candidates if e.id not in parks and not api.core._park_mark(e)]
+        if any(worker.is_alive() for worker in threads):
+            # One completion per native batch, not a timer. Re-read the pool
+            # in the initiating context; don't capture rows or credentials.
+            threading.Thread(target=copy_context().run, args=(_after_refresh, threads, root, provider),
+                             name='agent-model-priority', daemon=True).start()
+            if any(cold):
+                return
+    # Account Pool is optional. Never load/seed a pool or import a disabled
+    # companion just to order existing rows. Take locks in management order.
+    from hermes_cli.auth import _auth_store_lock, write_credential_pool
+    with api._exclusive() if api is not None else nullcontext():
+        if management_block(root) or get_pool_strategy(provider) != 'fill_first':
+            return
+        parked = (api.core._read_parked() if api is not None else
+                  _json(root / 'account-pool-parking.json', 1 << 20).get('parked', []))
+        parks = {r.get('id') for r in parked if isinstance(r, dict) and r.get('_provider') == provider}
+        rows = [e for e in candidates if e.id not in parks and e.last_error_reason != 'parked'
+                and not (api is not None and api.core._park_mark(e))]
         if len(rows) < 2:
             return
         ranked = rank_available(rows, model)
         if rows == ranked:
             return
-        # Re-check ownership, membership and status after the asynchronous quota fetch.
-        if management_block(root) or get_pool_strategy(provider) != 'fill_first':
+        # One atomic priority update. Keep non-candidates in their slots and
+        # retain all raw fields, including cooldowns and provider extensions.
+        by_id = {r['id']: r for r in raw}
+        if len(by_id) != len(raw) or not all(by_id):
             return
-        pool = api.core._pool(provider)
-        entries = pool.entries()
-        current = [e for e in eligible_pool_entries(entries, model=model)
-                   if e.id not in parks and not api.core._park_mark(e)]
-        if pool.provider != provider or current != rows:
-            return
-        # Preserve the positions of other rows, including parked and model-limited logins.
         order = iter(e.id for e in ranked)
         ids = {e.id for e in rows}
-        target = [next(order) if e.id in ids else e.id for e in entries]
-        for index, entry_id in enumerate(target):
-            if pool.entries()[index].id != entry_id:
-                pool.move_entry(entry_id, index)
+        target = [next(order) if e.id in ids else e.id for e in sorted(entries, key=lambda e: e.priority)]
+        with _auth_store_lock(timeout_seconds=0.5):
+            if management_block(root) or read_credential_pool(provider) != raw:
+                return  # A concurrent update wins; use the next event instead.
+            write_credential_pool(provider, [dict(by_id[key], priority=i) for i, key in enumerate(target)])
 
 
 def _account_tokens(root, now):
@@ -571,7 +614,7 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 secrets = (entry.access_token, entry.refresh_token, entry.agent_key)
                 if privacy and '@' in label or any(s and s in label for s in secrets):
                     label = entry.id
-                rows.append({'id': entry.id, 'provider': provider, 'label': label[:128],
+                rows.append({'id': entry.id, 'provider': provider, 'label': label[:128], '_priority': entry.priority,
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
                              'read_only': borrowed,
                              'in_rotation': status in ('Available', 'Active') and bool((entry.runtime_api_key or '').strip()),
@@ -588,7 +631,10 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
             except (Exception, SystemExit):
                 rotation = 'unknown'
     managed = api is not None and block is None
-    return {'accounts': rank_accounts(rows, now), 'rotation': rotation, 'management': managed,
+    accounts = rank_accounts(rows, now)
+    for row in accounts:
+        row.pop('_priority')
+    return {'accounts': accounts, 'rotation': rotation, 'management': managed,
             'can_park': managed,
             'management_note': None if managed else block or 'Enable Account Pool 4.x in the default profile and refresh.',
             'signin': signin_options(api) if managed and supports_signin(api) else []}
