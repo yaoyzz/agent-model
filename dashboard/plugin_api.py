@@ -197,7 +197,7 @@ def _profile_meta(home: Path) -> dict:
         data = yaml.safe_load((home / "profile.yaml").read_text(encoding="utf-8-sig")) or {}
         bots = (data.get("ui_meta") or {}).get("hermes-bots") or {}
         return {"display_name": data.get("display_name"), "description": data.get("description"),
-                "bot_title": bots.get("title")}
+                "bot_title": bots.get("title"), "ui_meta": {"hermes-bots": bots}}
     except Exception:
         return {}
 
@@ -223,8 +223,14 @@ def _list_bots() -> list[dict]:
     out = []
     for name, home in homes.items():
         info = infos.get(name)
-        meta = _profile_meta(home) if info is None else {}
+        meta = _profile_meta(home) if info is None or not hasattr(info, 'ui_meta') else {}
+        ui = getattr(info, 'ui_meta', None) or meta.get('ui_meta')
+        section = ui.get('hermes-bots') if isinstance(ui, dict) else None
+        section = section if isinstance(section, dict) else {}
+        team = next((v.strip() for v in (section.get('sectionId'), section.get('sectionName'))
+                     if isinstance(v, str) and v.strip()), '')
         out.append({
+            "team": team,
             "name": name,
             **{key: str(getattr(info, key, None) or meta.get(key) or "").strip()
                for key in ("display_name", "bot_title", "description")},
@@ -1013,7 +1019,9 @@ def create_rule(body: dict = Body(...)):
     with core.RuleStore._lock:
         data = store.load()
         try:
-            store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body), body.get("compaction", "default"))
+            rule = store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body),
+                                body.get("compaction", "default"), body.get("service_tier", "default"))
+            _validate_speed(rule)
         except ValueError as exc:
             _bad_request(exc)
         store.save(data)
@@ -1052,18 +1060,19 @@ def update_rule(rule_id: str, body: dict = Body(...)):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
-        patch = {k: body[k] for k in ("name", "primary", "compaction") if k in body}
+        patch = {k: body[k] for k in ("name", "primary", "compaction", "service_tier") if k in body}
         if "fallbacks" in body or "fallback" in body:
             patch["fallbacks"] = _fallbacks_of(body)
         try:
             rule = store.update(data, rule_id, patch)
+            _validate_speed(rule)
         except KeyError:
             raise HTTPException(status_code=404, detail="rule not found")
         except ValueError as exc:
             _bad_request(exc)
         store.save(data)
         applied = []
-        if patch.keys() & {"primary", "fallbacks", "compaction"} and rule["bots"]:
+        if patch.keys() & {"primary", "fallbacks", "compaction", "service_tier"} and rule["bots"]:
             applied = _apply_rule(rule, list(rule["bots"]), _bots_by_name(), f"rule {rule['name']} edited")
         return _mutation_response(data, applied)
 
@@ -1226,17 +1235,50 @@ def check(provider: str = Query(""), model: str = Query(""), base_url: str = Que
             fut.result(timeout=CATALOG_WAIT)
         except Exception:
             pass
-    return {"route": route, "health": _health(route), "efforts": _route_efforts(route)}
+    return {"route": route, "health": _health(route), "efforts": _route_efforts(route), "fast": _fast_supported(route)}
+
+
+def _fast_supported(route: dict) -> bool:
+    # The model name alone is insufficient: proxies may not support the tier.
+    try:
+        from hermes_cli.models import resolve_fast_mode_overrides
+        return bool(resolve_fast_mode_overrides(route["model"], provider=route["provider"],
+                                                base_url=route.get("base_url")))
+    except Exception:
+        return False
+
+
+def _validate_speed(rule: dict) -> None:
+    if rule.get("service_tier") == "fast" and not any(
+            _fast_supported(r) for r in [rule["primary"], *core.rule_fallbacks(rule)]):
+        raise ValueError("No model in this rule supports Fast. Choose Normal or keep the agent setting.")
 
 
 def _route_efforts(route: dict) -> list[str]:
-    """Thinking levels Hermes offers for this route (its ``/reasoning`` menu), ``none`` first;
-    the full vocabulary when this Hermes cannot say."""
-    levels: tuple = ()
+    """Hide unsupported reasoning, preserving Hermes' menu when metadata is unknown."""
+    provider, model, url = route["provider"], route["model"], route.get("base_url") or None
+    try:
+        from agent.models_dev import get_model_capabilities
+        caps = get_model_capabilities(provider, model, allow_network=False)
+        if caps is not None and caps.supports_reasoning is False:
+            return []
+    except Exception:
+        pass
+    levels = set(core.REASONING_EFFORTS)
     try:
         from agent.reasoning_effort import offered_effort_levels
-        levels = offered_effort_levels(route["provider"], route["model"], route.get("base_url") or None)
+        levels.intersection_update(offered_effort_levels(provider, model, url))
+        if provider == 'openai-codex':
+            from agent.reasoning_effort import route_supported_efforts
+            levels.intersection_update(route_supported_efforts(provider, model, base_url=url))
+        elif provider == 'anthropic' and model.startswith('claude-'):
+            from agent.anthropic_adapter import (_supports_adaptive_thinking,
+                                                 _supports_xhigh_effort, _accepts_thinking_disable)
+            levels.difference_update(('minimal', 'ultra'))
+            if not _supports_xhigh_effort(model):
+                levels.discard('xhigh')
+            if _supports_adaptive_thinking(model) and not _accepts_thinking_disable(model):
+                levels.discard('none')
     except Exception:
         log.debug("agent-model: effort lookup failed for %s", route.get("model"), exc_info=True)
-    out = [lv for lv in core.REASONING_EFFORTS if lv in set(levels or ())]
-    return out or list(core.REASONING_EFFORTS)
+    return [lv for lv in core.REASONING_EFFORTS if lv in levels]

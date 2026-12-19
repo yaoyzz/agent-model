@@ -333,6 +333,17 @@ def fallback_block(routes: Any) -> Any:
 COMPACTION_KEYS = ("enabled", "codex_responses_native", "codex_app_server_auto")
 
 
+def clean_tier(mode: Any) -> str:
+    if mode not in ("default", "fast", "normal"):
+        raise ValueError("service_tier must be default, fast or normal")
+    return mode
+
+
+def _tier(cfg: dict):
+    agent = cfg.get("agent")
+    return agent.get("service_tier") if isinstance(agent, dict) else None
+
+
 def clean_compaction(mode: Any) -> str:
     if mode not in ("default", "hermes", "provider"):
         raise ValueError("compaction must be default, hermes or provider")
@@ -376,6 +387,11 @@ def apply_rule_to_config(raw_cfg: Any, rule: dict) -> dict:
         agent = dict(agent) if isinstance(agent, dict) else {}
         agent["reasoning_overrides"] = {**reasoning_overrides(cfg), **want}
         cfg["agent"] = agent
+    tier = clean_tier(rule.get("service_tier", "default"))
+    if tier != "default":
+        if not isinstance(cfg.get("agent"), dict):
+            cfg["agent"] = {}
+        cfg["agent"]["service_tier"] = tier
     settings = compression_settings(rule)
     if settings:
         cfg["compression"] = {**_compression(cfg), **settings}
@@ -392,6 +408,9 @@ def config_matches_rule(raw_cfg: Any, rule: dict) -> bool:
     try:
         efforts = rule_efforts(rule.get("primary"), want)
         settings = compression_settings(rule)
+        tier = clean_tier(rule.get("service_tier", "default"))
+        if tier != "default" and _tier(cfg) != tier:
+            return False
     except ValueError:
         return False
     overrides = reasoning_overrides(cfg)
@@ -487,7 +506,8 @@ class RuleStore:
             raise ValueError(f"name must be 1-{MAX_NAME} printable characters")
         return name
 
-    def create(self, data: dict, name: Any, primary: Any, fallbacks: Any, compaction: Any = "default") -> dict:
+    def create(self, data: dict, name: Any, primary: Any, fallbacks: Any, compaction: Any = "default",
+               service_tier: Any = "default") -> dict:
         name = self.clean_name(name)
         if any(r["name"].lower() == name.lower() for r in data["rules"]):
             raise ValueError(f"a rule named '{name}' already exists")
@@ -497,6 +517,7 @@ class RuleStore:
             "primary": clean_route(primary, "default", required=True),
             "fallbacks": clean_routes(fallbacks),
             "compaction": clean_compaction(compaction),
+            "service_tier": clean_tier(service_tier),
             "bots": [],
             "created_at": _now(),
             "updated_at": _now(),
@@ -515,8 +536,10 @@ class RuleStore:
         primary = clean_route(patch["primary"], "default", required=True) if "primary" in patch else rule["primary"]
         chain = clean_routes(patch["fallbacks"]) if "fallbacks" in patch else rule_fallbacks(rule)
         rule_efforts(primary, chain)  # validate before touching the stored rule
+        tier = clean_tier(patch.get("service_tier", rule.get("service_tier", "default")))
         if "compaction" in patch:
             rule["compaction"] = clean_compaction(patch["compaction"])
+        rule["service_tier"] = tier
         rule["name"], rule["primary"] = name, primary
         if "fallbacks" in patch:
             rule["fallbacks"] = chain
@@ -612,6 +635,9 @@ def backup_entry(bot: str, raw_cfg: Any, reason: str, models: Iterable[str] = ()
     levels = {m: (overrides.get(m) if isinstance(overrides.get(m), str) else None) for m in models}
     if levels:
         entry["reasoning_overrides"] = levels
+    tier = _tier(cfg)
+    if tier in ("", "normal", "default", "off", "fast", "priority", "auto", "cold", "ultrafast"):
+        entry["service_tier"] = tier
     if compaction != "default":
         entry["compression"] = {}
         for key in COMPACTION_KEYS:
@@ -634,7 +660,7 @@ def append_backup(data_dir: Path, bot: str, raw_cfg: Any, reason: str, models: I
 def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
     """Dotted-key updates (``None`` = remove) that turn *old_cfg* into *new_cfg*, limited to what
     a rule owns: ``model.*``, ``fallback_model``, ``fallback_providers`` (only ever removed) and
-    ``agent.reasoning_overrides``, plus the three opt-in compaction keys.
+    ``agent.reasoning_overrides``, ``agent.service_tier``, plus the three opt-in compaction keys.
 
     ``model`` keys are set one by one so unrelated keys in the block stay as they are; a block
     that is not a mapping on either side (or has a dotted key) is replaced as a whole. The
@@ -655,6 +681,8 @@ def config_updates(old_cfg: Any, new_cfg: Any) -> dict:
     for key in ("fallback_model", "fallback_providers"):
         if old.get(key) != new.get(key):
             updates[key] = copy.deepcopy(new.get(key))
+    if _tier(old) != _tier(new):
+        updates["agent.service_tier"] = _tier(new)
     if reasoning_overrides(old) != reasoning_overrides(new):
         updates["agent.reasoning_overrides"] = copy.deepcopy(reasoning_overrides(new)) or None
     for key in COMPACTION_KEYS:
@@ -794,6 +822,7 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
         chain = rule_fallbacks(rule)
         rules_out.append({
             "id": rule["id"], "name": rule["name"], "primary": rule["primary"],
+            "service_tier": rule.get("service_tier", "default"),
             "fallbacks": chain, "bots": members, "compaction": rule.get("compaction", "default"),
             "primary_key": assess(rule["primary"]), "fallback_keys": [assess(r) for r in chain],
             "updated_at": rule.get("updated_at"),

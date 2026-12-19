@@ -102,6 +102,57 @@ class ApiTests(unittest.TestCase):
         base = self.home if profile == "default" else self.home / "profiles" / profile
         return read_user_config_raw(base / "config.yaml")
 
+    def test_portrait_team_is_the_bots_section_not_the_model_rule(self):
+        for name in ('alpha', 'beta'):
+            _write(self.home / 'profiles' / name / 'profile.yaml',
+                   'ui_meta: {hermes-bots: {sectionName: Research, sectionId: group-a, private: secret-note}}')
+        def check():
+            res = self.client.get(self.url('/state'))
+            self.assertNotIn('secret-note', res.text)
+            teams = {b['name']: b.get('team') for b in res.json()['bots']}
+            self.assertEqual(teams, {'default': '', 'alpha': 'group-a', 'beta': 'group-a'})
+        check()
+        with patch.dict(sys.modules, {'hermes_cli.profiles': None}):
+            check()
+
+    def test_model_options_respect_route_and_endpoint(self):
+        from types import SimpleNamespace
+        def check(model, **kwargs):
+            return self.client.get(self.url('/check'), params={'provider': 'anthropic', 'model': model, **kwargs}).json()
+        with patch('agent.models_dev.get_model_capabilities', return_value=SimpleNamespace(supports_reasoning=True)):
+            opus = check('claude-opus-5-5')
+            self.assertTrue(opus.get('fast'))
+            self.assertIn('high', opus['efforts'])
+            self.assertFalse(check('claude-opus-5-5', base_url='https://relay.example/v1')['fast'])
+            self.assertFalse(check('claude-sonnet-5-5')['fast'])
+        with patch('agent.models_dev.get_model_capabilities', return_value=SimpleNamespace(supports_reasoning=False)):
+            self.assertEqual(check('plain-chat-model')['efforts'], [])
+
+    def test_fast_mode_is_opt_in_for_the_whole_rule(self):
+        primary = {'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}
+        fallback = {'provider': 'anthropic', 'model': 'claude-opus-5-5', 'reasoning_effort': 'high'}
+        body = {'name': 'Speed', 'primary': primary, 'fallbacks': [fallback], 'service_tier': 'fast'}
+        for invalid in ({'service_tier': 'turbo'}, {'fallbacks': []}):
+            self.assertEqual(self.client.post(self.url('/rules'), json={**body, **invalid}).status_code, 400)
+        result = self.client.post(self.url('/rules'), json=body).json()
+        rule = result['state']['rules'][0]
+        self.assertEqual(rule['service_tier'], 'fast')
+        res = self.client.post(self.url('/assign'), json={'bot': 'default', 'rule_id': rule['id']}).json()
+        self.assertTrue(next(b for b in res['state']['bots'] if b['name'] == 'default')['in_sync'])
+        cfg = self.raw('default')
+        self.assertEqual(cfg['agent']['service_tier'], 'fast')
+        self.assertEqual(cfg['agent']['max_turns'], 40)
+        self.assertEqual(cfg['agent']['reasoning_overrides'][fallback['model']], 'high')
+        self.assertNotIn('service_tier', cfg['fallback_model'])
+        url = self.url('/rules/' + rule['id'])
+        self.assertEqual(self.client.patch(url, json={'fallbacks': []}).status_code, 400)
+        self.assertEqual(self.client.patch(url, json={'service_tier': 'normal'}).status_code, 200)
+        self.assertEqual(self.raw('default')['agent']['service_tier'], 'normal')
+        backups = self.home / 'plugin-data' / 'agent-model' / 'backups' / 'default.jsonl'
+        self.assertEqual(json.loads(backups.read_text(encoding='utf-8').splitlines()[-1])['service_tier'], 'fast')
+        self.assertEqual(self.client.patch(url, json={'service_tier': 'default'}).status_code, 200)
+        self.assertEqual(self.raw('default')['agent']['service_tier'], 'normal')
+
     def test_state_includes_ungrouped_profiles_on_partial_discovery(self):
         from hermes_cli import profiles
 
@@ -608,7 +659,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(clash.status_code, 400)
         self.assertIn("thinking", clash.json()["detail"])
         levels = self.client.get(self.url("/check"), params={"provider": "openai-codex", "model": "gpt-6.2-sol"}).json()["efforts"]
-        self.assertEqual(levels[0], "none")
+        from agent.reasoning_effort import route_supported_efforts
+        self.assertTrue(levels)
+        self.assertTrue(set(levels) <= set(route_supported_efforts('openai-codex', 'gpt-6.2-sol')))
         self.assertTrue(set(levels) <= set(self.api.core.REASONING_EFFORTS))
         self.assertEqual(levels, sorted(levels, key=self.api.core.REASONING_EFFORTS.index))
 

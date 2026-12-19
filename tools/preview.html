@@ -59,6 +59,7 @@
       ['default', SOL, null], ['planner', OPUS, SOL], ['reviewer', SONNET, SOL], ['usage-checker', LUNA, SONNET],
       ['dmus', DEP, OLD], ['blocker-resolver', OPUS, null], ['storage-manager', OLD, null], ['cache-refresher', LUNA, null]
     ].map(([name, primary, fallback]) => ({ name, display_name: '', is_default: name === 'default', primary, fallbacks: fallback ? [fallback] : [] }))
+    for (const bot of bots) bot.team = ['planner', 'reviewer', 'blocker-resolver'].includes(bot.name) ? 'planning' : ['storage-manager', 'cache-refresher'].includes(bot.name) ? 'operations' : ''
     bots.find(b => b.name === 'blocker-resolver').bot_title = 'Blocker Resolver'
     const state = () => ({
       rules: rules.map(r => ({ ...r, primary_key: k(r.primary), fallback_keys: r.fallbacks.map(k) })),
@@ -101,7 +102,7 @@
       if (path.startsWith('/check')) {
         const q = new URLSearchParams(path.split('?')[1] || '')
         const efforts = q.get('provider') === 'anthropic' ? ['none', 'low', 'medium', 'high', 'max'] : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
-        return { route: { provider: q.get('provider'), model: q.get('model') }, health: path.includes('gpt-5.4') ? health[k(OLD)] : ok, efforts }
+        return { fast: [OPUS.model, SOL.model].includes(q.get('model')), route: { provider: q.get('provider'), model: q.get('model') }, health: path.includes('gpt-5.4') ? health[k(OLD)] : ok, efforts }
       }
       if (path === '/usage/all') return { usage: {
         default: { last_7_days: 84210, total: 1320865 },

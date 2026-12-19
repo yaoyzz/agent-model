@@ -117,7 +117,8 @@ function makeBackend() {
     if (path.startsWith('/check')) {
       const q = new URLSearchParams(path.split('?')[1])
       const efforts = q.get('provider') === 'anthropic' ? ['none', 'low', 'medium', 'high', 'max'] : ['none', 'low', 'medium', 'high']
-      return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] }, efforts }
+      return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] },
+        fast: q.get('model') === OPUS.model, efforts: q.get('model') === OLD.model ? [] : efforts }
     }
     if (path === '/reorder') {
       const byId = new Map(rules.map(r => [r.id, r]))
@@ -352,6 +353,7 @@ async function exercise(Page, backend) {
   assert.ok(modal, 'editor open')
   const mode = modal.querySelector('[aria-label="Context compaction"]')
   assert.ok(mode)
+  assert.equal(modal.querySelectorAll('[aria-label="Fast mode"], [aria-label="Thinking level"]').length, 0, 'blank route offers no optional modes')
   assert.equal(await menuValue(mode), 'default')
   await choose(mode, 'provider')
   const inputs = modal.querySelectorAll('input.bm-input')
@@ -448,6 +450,7 @@ async function exercise(Page, backend) {
 
   // Thinking level per model: offered levels come from /check for that route.
   const effortSelect = i => fbBlocks()[i].querySelector('button.bm-effort-select')
+  await waitFor(() => effortSelect(0), 'checked thinking options')
   assert.equal(effortSelect(0).textContent, 'Default\u25BE', 'Default keeps the bot\u2019s own setting')
   assert.ok(effortSelect(0).matches('.bm-input'), 'styled like the provider/model inputs')
   for (let i = 0; ; i++) {
@@ -472,12 +475,19 @@ async function exercise(Page, backend) {
     setValue(inputs[2], 'gpt-5.4')
   })
   await waitFor(() => modal.querySelector('.bm-check .bm-warn--error'), 'editor warning', 4000)
+  const speed = modal.querySelector('[aria-label="Fast mode"]')
+  assert.ok(speed, 'a compatible fallback offers Fast')
+  assert.equal(await menuValue(speed), 'default')
+  assert.equal(routeBlock(0).querySelector('[aria-label="Thinking level"]'), null, 'no thinking on unsupported routes')
+  assert.equal(modal.querySelectorAll('.bm-fast-supported').length, 1)
+  assert.ok(fbBlocks()[0].querySelector('.bm-fast-supported'))
+  await choose(speed, 'fast')
   const create = [...modal.querySelectorAll('button')].find(b => b.textContent === 'Create rule')
   assert.equal(create.disabled, false)
   await act(async () => { create.click() })
   await waitFor(() => card(container, 'Legacy'), 'new rule card')
   const post = backend.calls.find(c => c.path === '/rules' && c.method === 'POST')
-  assert.deepEqual(post.body, { name: 'Legacy', compaction: 'provider', primary: OLD, fallbacks: [{ ...OPUS, reasoning_effort: 'high' }, SOL] })
+  assert.deepEqual(post.body, { name: 'Legacy', compaction: 'provider', service_tier: 'fast', primary: OLD, fallbacks: [{ ...OPUS, reasoning_effort: 'high' }, SOL] })
   assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-model-label')].map(l => l.textContent), ['Default', 'Fallback 1', 'Fallback 2'])
   assert.deepEqual([...card(container, 'Legacy').querySelectorAll('.bm-effort')].map(l => l.textContent), ['High'])
   assert.ok(card(container, 'Legacy').querySelector('.bm-model .bm-warn--error'), 'new rule flagged')
@@ -485,6 +495,7 @@ async function exercise(Page, backend) {
   await act(async () => card(container, 'Legacy').querySelector('[title="Edit rule"]').click())
   const editMode = document.querySelector('.bm-modal [aria-label="Context compaction"]')
   assert.equal(await menuValue(editMode), 'provider')
+  assert.equal(await menuValue(document.querySelector('.bm-modal [aria-label="Fast mode"]')), 'fast')
   await choose(editMode, 'hermes')
   await act(async () => [...document.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Save rule').click())
   await waitFor(() => !document.querySelector('.bm-modal'), 'saved compaction')
@@ -711,9 +722,11 @@ test('account assignments follow the same poll as running agents, even without t
   assert.match(row.textContent, /Active.*Alpha Bot.*actual-model/s)
   assert.match(row.querySelector('.bm-pool-bots').textContent, /inferred/i)
   live.id = null
+  live.inferred = false
+  live.unconfirmed_reason = 'tracker_off'
   await act(async () => tick())
   assert.doesNotMatch(row.textContent, /Active|Alpha Bot/)
-  assert.match(pool.textContent, /Account unconfirmed.*Alpha Bot.*actual-model/s)
+  assert.match(pool.textContent, /Account unconfirmed.*Alpha Bot.*actual-model.*tracking off/is)
   backend.activity = () => ({ running: [], current: {} })
   await act(async () => tick())
   assert.doesNotMatch(pool.textContent, /Alpha Bot|actual-model|unconfirmed/)
@@ -1028,20 +1041,26 @@ test('bot title is visible and searchable alongside the profile identity', async
   assert.deepEqual(backend.calls.find(c => c.path === '/assign').body, { bot: 'beta', rule_id: 'r1' })
 })
 
-test('avatar colors distinguish agents and stay with the profile on filter, move and refresh', async t => {
+test('avatar colors follow Bots teams across rules, filtering and moves; unassigned share one hue', async t => {
   const backend = makeBackend()
+  let team = 'research'
+  backend.snapshot = s => ({ ...s, bots: s.bots.reverse().map(b => ({ ...b, team: b.name === 'default' ? '' : b.name === 'alpha' ? 'research' : team })) })
   const page = await mount(t, backend)
   const color = name => chip(page, name).querySelector('.bm-avatar').style.getPropertyValue('--bm-hue')
-  const colors = ['Alpha Bot', 'default', 'beta'].map(color)
-  assert.ok(colors.every(Boolean))
-  assert.equal(new Set(colors).size, 3)
+  const research = color('Alpha Bot'), unassigned = color('default')
+  assert.ok(research && unassigned)
+  assert.notEqual(research, unassigned)
+  assert.equal(color('beta'), research)
   await act(async () => setValue(page.querySelector('.bm-search'), 'beta'))
-  assert.equal(color('beta'), colors[2])
   await choose(chip(page, 'beta').querySelector('button.bm-move'), 'r1')
-  assert.equal(color('beta'), colors[2])
-  backend.snapshot = s => ({ ...s, bots: s.bots.reverse() })
+  assert.equal(color('beta'), research)
+  team = 'support'
   await act(async () => page.querySelector('.bm-refresh').click())
-  assert.equal(color('beta'), colors[2])
+  assert.notEqual(color('beta'), research)
+  assert.notEqual(color('beta'), unassigned)
+  team = ''
+  await act(async () => page.querySelector('.bm-refresh').click())
+  assert.equal(color('beta'), unassigned)
 })
 
 test('activity polls silently without overlap, clears stale indicators and stops on unmount', async t => {

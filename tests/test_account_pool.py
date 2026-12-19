@@ -564,6 +564,7 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual([b['model'] for b in inventory()['single']['bots']], ['live-model', 'other-model'])
         save_pool(['single', 'another'])
         self.assertIsNone(active()['live-model']['id'])
+        self.assertEqual(active()['live-model'].get('unconfirmed_reason'), 'tracker_off')
         self.assertFalse(any(a['bots'] for a in inventory().values()))
         def record(sid, ident, ts):
             return dict(session_id=sid, account_id=ident, profile='worker', provider='openrouter',
@@ -660,6 +661,11 @@ class PoolApiTests(unittest.TestCase):
             self.assertIsNone(live['custom']['id'])
             self.assertIsNone(live['idle']['id'])
             preview.assert_called_once_with([], refresh=False)
+            # Account Pool may have recorded the previous provider just before fallback.
+            (self.home / 'account-pool-sessions.json').write_text(json.dumps({'sessions': {'worker:live': {
+                'session_id': 'live', 'profile': 'worker', 'provider': 'openai-codex',
+                'account_id': 'old', 'last_seen': time.time()}}}), encoding='utf-8')
+            self.assertEqual(assignments()['live']['id'], 'claude-code-borrowed')
             row = self.client.get('/account-pool').json()['accounts'][0]
             self.assertEqual(row['bots'], [{'name': 'worker', 'model': 'live', 'inferred': True}])
             preview.return_value = 'different-login'
@@ -672,6 +678,38 @@ class PoolApiTests(unittest.TestCase):
             suppressed.return_value = True
             self.assertIsNone(assignments()['live']['id'])
             preview.assert_not_called()
+
+    def test_claude_native_fallback_without_any_pool_row(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        windows = (AccountUsageWindow('Current session', 35, now + timedelta(hours=2)),
+                   AccountUsageWindow('Current week', 60, now + timedelta(days=2)))
+        with (patch('agent.allowance.anthropic.anthropic_usage_rows', return_value=[]),
+              patch('agent.allowance.anthropic.anthropic_usage_token', return_value='fixture-native') as preview,
+              patch('agent.anthropic_credentials.read_claude_code_credentials', return_value={'accessToken': 'fixture-native'}),
+              patch('agent.credential_sources.adopt_claude_code_login_enabled', return_value=True) as adopt,
+              patch('hermes_cli.auth.is_source_suppressed', return_value=False) as suppressed,
+              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh,
+              patch('agent.account_usage_cache.cached_account_usage', return_value=AccountUsageSnapshot('anthropic', 'test', now, windows=windows))):
+            res = self.client.get('/account-pool')
+            self.assertNotIn('fixture-native', res.text)
+            self.assertEqual(len(res.json()['accounts']), 1)
+            row = res.json()['accounts'][0]
+            self.assertTrue(row['read_only'])
+            self.assertEqual((row['session']['remaining'], row['weekly']['remaining']), (65, 40))
+            preview.assert_called_once_with([], refresh=False)
+            self.assertEqual(refresh.call_args.args[0][0]['provider'], 'anthropic')
+            refresh.reset_mock()
+            preview.return_value = 'not-claude-code'
+            self.assertEqual(self.client.get('/account-pool').json()['accounts'], [])
+            preview.return_value = 'fixture-native'
+            suppressed.return_value = True
+            self.assertEqual(self.client.get('/account-pool').json()['accounts'], [])
+            suppressed.return_value, adopt.return_value = False, False
+            self.assertEqual(self.client.get('/account-pool').json()['accounts'], [])
+            refresh.assert_not_called()
+        self.assertFalse(auth.read_credential_pool('anthropic'))
 
     def test_claude_worker_only_login_visible_once_and_distinct_from_shared_accounts(self):
         from agent.credential_pool import PooledCredential

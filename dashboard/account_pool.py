@@ -231,6 +231,7 @@ def live_assignments(root, homes, turns, now, claude=None):
 
     claude = claude or ClaudeLogins(root)
     assigned = []
+    tracking = {}
     for name, sessions, route in turns:
         record = max((latest[name, sid] for sid in sessions if (name, sid) in latest),
                      key=lambda r: r['last_seen'], default={})
@@ -257,12 +258,24 @@ def live_assignments(root, homes, turns, now, claude=None):
                 candidates = claude.view(homes[name])
                 if len(candidates) == 1 and claude.borrowed(candidates[0]):
                     entry_id, inferred = claude.reference, True
-                elif (not candidates and route.get('native_claude') and not record
+                elif (not candidates and route.get('native_claude') and record.get('provider') != provider
                       and not ids(homes[name], provider) and claude.matches_fallback(homes[name], homes.values())):
                     entry_id, inferred = claude.reference, True
         # One result per lease, even if parallel workers share every visible field.
-        assigned.append({'name': name, 'provider': provider, 'id': entry_id,
-                         'model': model[:256], 'inferred': inferred})
+        item = {'name': name, 'provider': provider, 'id': entry_id,
+                'model': model[:256], 'inferred': inferred}
+        if not entry_id and PROVIDER.fullmatch(provider) and len(ids(root, provider)) > 1:
+            if name not in tracking:
+                try:
+                    from pm.plugins_state import _enabled_from_config, read_home_selection
+                    home = homes[name]
+                    selected = _enabled_from_config(read_home_selection(home) or {}, home / 'plugins')
+                    tracking[name] = any(key == COMPANION and tree is not None for key, tree in selected)
+                except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+                    tracking[name] = None
+            if tracking[name] is False:
+                item['unconfirmed_reason'] = 'tracker_off'
+        assigned.append(item)
     return assigned
 
 
@@ -560,6 +573,25 @@ class ClaudeLogins:
             for candidate in self.view(home):
                 if self.borrowed(candidate):
                     return replace(candidate, id=self.reference)
+        # Native inference may use Claude Code directly, leaving no pool row
+        # in any profile. Only project the root's verified, read-only login.
+        if self.view(self.root) or self.root in self._failed:
+            return None
+        try:
+            from agent.allowance.anthropic import anthropic_usage_token
+            from agent.anthropic_credentials import read_claude_code_credentials
+            from agent.credential_pool import PooledCredential
+            from agent.credential_sources import adopt_claude_code_login_enabled
+            from hermes_cli.auth import is_source_suppressed
+            with home_scope(self.root):
+                if not adopt_claude_code_login_enabled() or is_source_suppressed('anthropic', 'claude_code'):
+                    return None
+                token = anthropic_usage_token([], refresh=False)
+                if token and token == (read_claude_code_credentials() or {}).get('accessToken'):
+                    return PooledCredential('anthropic', self.reference, 'Claude Code', 'oauth', 0,
+                                            'claude_code', token)
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            pass
         return None
 
     def matches_fallback(self, home, homes):

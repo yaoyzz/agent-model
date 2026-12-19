@@ -696,6 +696,7 @@ function createAgentModelApp(env) {
     h('div', { className: 'bm-card-head' },
       h('div', { className: 'bm-card-title' },
         h('span', { className: 'bm-ellipsis' }, rule.name),
+        rule.service_tier === 'fast' ? h('span', { className: 'bm-tag' }, 'Fast') : null,
         h(MemberCount, { bots: members, folded })),
       h('div', { className: 'bm-card-tools' },
         drifted ? h(Btn, { variant: 'warn', icon: '\u21BB', disabled: busy, title: drifted + ' bot(s) drifted from this rule. Re-apply the rule to them.', onClick: () => props.onApply(rule) }, 'Apply') : null,
@@ -926,7 +927,7 @@ function createAgentModelApp(env) {
         const q = '?provider=' + encodeURIComponent(route.provider) + '&model=' + encodeURIComponent(route.model) +
           (route.base_url ? '&base_url=' + encodeURIComponent(route.base_url) : '')
         request('/check' + q)
-          .then(res => { if (alive) setResult({ state: 'done', health: res.health, efforts: Array.isArray(res.efforts) ? res.efforts : null }) })
+          .then(res => { if (alive) setResult({ state: 'done', health: res.health, fast: res.fast === true, efforts: Array.isArray(res.efforts) ? res.efforts : null }) })
           .catch(err => { if (alive) setResult({ state: 'failed', health: null, error: errorText(err) }) })
       }, CHECK_DEBOUNCE_MS)
       return () => { alive = false; clearTimeout(t) }
@@ -979,15 +980,24 @@ function createAgentModelApp(env) {
     const { value, onChange, providers, required } = props
     const catalog = useCatalog(value.provider)
     const check = useRouteCheck(routeOrNull(value))
+    const { reportFast } = props
+    useEffect(() => {
+      if (!check.fast) return
+      reportFast(value._k, true)
+      return () => reportFast(value._k, false)
+    }, [check.fast, value._k, reportFast])
     const [showUrl, setShowUrl] = useState(Boolean(value.base_url) || isCustom(value.provider))
-    const set = patch => onChange(Object.assign({}, value, patch))
+    const set = patch => {
+      const next = { ...value, ...patch }
+      if (!sameModel(next, value) || next.base_url !== value.base_url) next.reasoning_effort = ''
+      onChange(next)
+    }
     const pOpts = useMemo(() => providerOptions(providers), [providers])
     const mOpts = useMemo(() => modelOptions(catalog.models, catalog.info), [catalog.models, catalog.info])
     const health = check.health
     const custom = isCustom(value.provider)
-    // Levels Hermes offers for this model (its /reasoning menu); every level until it answers. A
-    // saved level stays listed even if the model no longer advertises it.
-    const offered = (check.efforts && check.efforts.length ? check.efforts : EFFORTS).filter(l => EFFORTS.indexOf(l) >= 0)
+    // Don't offer unverified levels while checking. Keep saved values editable.
+    const offered = (check.state === 'done' ? check.efforts ?? EFFORTS : []).filter(l => EFFORTS.includes(l))
     const levels = value.reasoning_effort && offered.indexOf(value.reasoning_effort) < 0 ? offered.concat([value.reasoning_effort]) : offered
     return h('div', { className: 'bm-route' },
       h('div', { className: 'bm-field-row' },
@@ -1008,7 +1018,7 @@ function createAgentModelApp(env) {
             emptyText: !value.provider ? 'Choose a provider first' : (custom ? 'Type the model id your endpoint serves' : 'No model list for this provider \u2014 type a model id'),
             onChange: v => set({ model: v })
           })),
-        h('div', { className: 'bm-field bm-field--effort' },
+        levels.length ? h('div', { className: 'bm-field bm-field--effort' },
           h('span', null, 'Thinking'),
           h(Select, {
             className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
@@ -1020,7 +1030,7 @@ function createAgentModelApp(env) {
             onChange: v => set({ reasoning_effort: v })
           },
           h('span', { className: 'bm-ellipsis' }, value.reasoning_effort ? (EFFORT_LABEL[value.reasoning_effort] || value.reasoning_effort) : 'Default'),
-          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')))),
+          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE'))) : null),
       showUrl
         ? h('label', { className: 'bm-field' },
             h('span', null, 'Base URL (custom endpoints only)'),
@@ -1030,6 +1040,7 @@ function createAgentModelApp(env) {
             }))
         : h('button', { type: 'button', className: 'bm-link', onClick: () => setShowUrl(true) }, '+ Custom base URL'),
       h('div', { className: 'bm-check' },
+        check.fast ? h('span', { className: 'bm-fast-supported bm-tag' }, 'Fast') : null,
         check.state === 'checking' ? h('span', { className: 'bm-muted' }, 'Checking model\u2026') : null,
         check.state === 'failed' ? h('span', { className: 'bm-muted' }, 'Could not check: ' + check.error) : null,
         check.state === 'done' && health && health.status === 'ok' ? h('span', { className: 'bm-ok' }, '\u2713 Available') : null,
@@ -1039,6 +1050,12 @@ function createAgentModelApp(env) {
               h(WarningSign, { health, compact: true }), ' ', health.issues.map(i => i.message).join(' '))
           : null))
   }
+
+  const SPEED = [
+    { value: 'default', label: 'Keep agent setting' },
+    { value: 'normal', label: 'Normal' },
+    { value: 'fast', label: 'Fast' }
+  ]
 
   const COMPACTION = [
     { value: 'default', label: 'Keep agent setting' },
@@ -1050,6 +1067,14 @@ function createAgentModelApp(env) {
     const rule = props.rule
     const [name, setName] = useState(rule ? rule.name : '')
     const [compaction, setCompaction] = useState(rule?.compaction || 'default')
+    const [tier, setTier] = useState(rule?.service_tier || 'default')
+    const [fastRoutes, setFastRoutes] = useState(() => new Set())
+    const reportFast = useCallback((key, supported) => setFastRoutes(prev => {
+      const next = new Set(prev)
+      if (supported) next.add(key)
+      else next.delete(key)
+      return next
+    }), [])
     // One ordered chain: item 0 is the default model, the rest are fallbacks in the order Hermes
     // tries them. Dragging a model (or its arrow buttons) moves it anywhere in the chain, so it can
     // become the default. New rules start with NO fallback; "+ Add fallback model" appends.
@@ -1152,7 +1177,7 @@ function createAgentModelApp(env) {
         h('div', { className: 'bm-fb-head' },
           h('span', { className: 'bm-fb-title' }, title),
           chain.length > 1 ? tools(i) : null),
-        h(RouteFields, { value: r, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
+        h(RouteFields, { value: r, reportFast, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
     }
     const tools = i => h('span', { className: 'bm-fb-tools' },
       h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: i === 1 ? 'Make this the default model' : 'Try this one earlier', 'aria-label': i === 1 ? 'Make fallback 1 the default model' : 'Move ' + (i ? 'fallback ' + i : 'default model') + ' up', onClick: () => moveAt(i, -1) }, '\u2191'),
@@ -1183,6 +1208,7 @@ function createAgentModelApp(env) {
       setSaving(true)
       setErr('')
       const body = { name: name.trim(), compaction, primary: routeOrNull(primary), fallbacks: filled.map(routeOrNull) }
+      if (tier !== 'default' || rule?.service_tier) body.service_tier = tier
       props.onSave(body).then(() => props.onClose()).catch(e => { setErr(errorText(e)); setSaving(false) })
     }
 
@@ -1211,6 +1237,14 @@ function createAgentModelApp(env) {
       // One keyed list, so React keeps each model's fields (and its check) as it changes role.
       h('fieldset', Object.assign({ className: cx('bm-fieldset', 'bm-chain', dropAt && dropAt.k === '__end' && 'bm-fieldset--drop') }, sectionDrop),
         h('legend', null, 'Models'),
+        fastRoutes.size || tier !== 'default' ? h('div', { className: 'bm-field' },
+          h('span', null, 'Fast mode'),
+          h(Select, {
+            className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select bm-speed-select',
+            label: 'Fast mode', options: SPEED, value: tier, onChange: setTier
+          }, h('span', null, SPEED.find(o => o.value === tier)?.label),
+          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')),
+          h('small', null, 'Applies to all supported models in this rule. Fast may cost more.')) : null,
         [routeItem(chain[0], 0),
           h('div', { key: '__help', className: 'bm-chain-sep' },
             h('div', { className: 'bm-chain-sep-title' }, 'Fallback models'),
@@ -1241,9 +1275,10 @@ function createAgentModelApp(env) {
       }
       return { ...rule, bots }
     })
-    // Spread hues by the golden angle over the full roster, independent of board order or filter.
-    const hues = new Map([...live.keys()].sort().map((name, i) => [name, (215 + i * 137.508) % 360]))
-    const bots = Array.from(live.values(), b => ({ ...b, hue: hues.get(b.name), rule_id: assigned.get(b.name) || null }))
+    // Bots sections span model rules. Reserve one hue for agents without a team.
+    const teams = [...new Set([...live.values()].map(b => b.team).filter(Boolean))].sort()
+    const hues = new Map(teams.map((team, i) => [team, (215 + (i + 1) * 137.508) % 360]))
+    const bots = Array.from(live.values(), b => ({ ...b, hue: hues.get(b.team) ?? 215, rule_id: assigned.get(b.name) || null }))
     return { ...snapshot, rules, bots }
   }
 
@@ -1556,6 +1591,7 @@ function createAgentModelApp(env) {
       return [...groups].map(([key, b]) => h('small', { key },
         (identities.get(b.name) || b.name) + ' · ' + (b.model || 'Waiting for model'),
         b.count > 1 ? ' ×' + b.count : null,
+        b.unconfirmed_reason === 'tracker_off' ? h('span', { className: 'bm-muted', title: 'Multiple logins available. Account Pool is not enabled for this agent.' }, ' · Tracking off') : null,
         b.inferred ? h('span', { className: 'bm-muted', title: 'Matched by the agent’s only provider login or its native Claude Code fallback, not by the session tracker.' }, ' (inferred)') : null))
     }
     const rotating = data?.accounts.filter(row => row.in_rotation ?? ['Active', 'Available'].includes(row.status)).length
@@ -2187,6 +2223,7 @@ const AGENT_MODEL_CSS = `
 .bm-fieldset legend { padding: 0 4px; font-weight: 600; font-size: 12px; }
 .bm-check-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .bm-route { display: flex; flex-direction: column; }
+.bm-fast-supported { margin-right: 8px; }
 .bm-check { min-height: 18px; font-size: 12px; margin-top: 6px; }
 .bm-overlay { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: start center; background: rgba(0,0,0,.45); padding: max(20px, 8vh) 20px 20px; overflow: auto; }
 .bm-modal { width: min(440px, 100%); max-height: calc(100vh - max(20px, 8vh) - 20px); display: flex; flex-direction: column; background: var(--bm-elev); color: var(--bm-fg); border: 1px solid var(--bm-border); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
