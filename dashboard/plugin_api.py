@@ -22,6 +22,8 @@ Routes
   POST   /rules/from-bot        ``{bot}``: new rule "New rule N" copied from the bot's current models
   POST   /assign                move a bot               {bot, rule_id|null, index?}
   POST   /reorder               order rule cards         {order: [rule ids]}
+  GET    /agent-model           Agent Model status per profile (active/outdated/disabled/missing + job)
+  POST   /agent-model/enable    ``{bots}``: install/update/enable Agent Model in those profiles (background)
   GET    /catalog               providers (+ models of ``?provider=``) for the rule editor
   GET    /check                 health + thinking levels of one route ``?provider=&model=&base_url=``
 """
@@ -95,6 +97,7 @@ def _load_core(filename="agent_model_core.py"):
 
 core = _load_core()
 account_pool = _load_core("account_pool.py")
+profile_enable = _load_core("profile_enable.py")
 
 
 # --------------------------------------------------------------------------------------------
@@ -539,11 +542,24 @@ def _state(data: Optional[dict] = None, *, wait: bool = False) -> dict:
         _providers()
         _warm_catalogs(_routes_of(data, bots), CATALOG_WAIT)
     state = core.build_state(data, bots, _read_cfg, _health)
+    _annotate_agent_model(state["bots"], {b["name"]: Path(b["path"]) for b in bots})
     state["data_dir"] = str(store.data_dir)
     state["backend_version"] = PLUGIN_VERSION
     with _catalog_lock:
         state["catalog_pending"] = bool(_catalog_inflight)
     return state
+
+
+def _annotate_agent_model(bots: list[dict], homes: dict[str, Path]) -> None:
+    """Add each bot's Agent Model status (see ``profile_enable``); read-only, never fails the board."""
+    ref = profile_enable.reference()
+    for bot in bots:
+        home = homes.get(bot["name"])
+        try:
+            bot["agent_model"] = profile_enable.describe(bot["name"], home, ref) if home else None
+        except Exception as exc:
+            log.debug("agent-model: plugin status of %s unavailable: %s", bot["name"], exc)
+            bot["agent_model"] = None
 
 
 def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: str) -> list[dict]:
@@ -1096,6 +1112,34 @@ def assign_bot(body: dict = Body(...)):
         store.save(data)
         applied = _apply_rule(target, [bot], bots, f"assigned to rule {target['name']}") if target else []
         return _mutation_response(data, applied)
+
+
+def _agent_model_statuses(names: Optional[list[str]] = None) -> dict:
+    homes, _ = _profile_homes()
+    ref = profile_enable.reference()
+    return {name: profile_enable.describe(name, home, ref) for name, home in homes.items()
+            if names is None or name in names}
+
+
+@router.get("/agent-model")
+def get_agent_model_status():
+    """Agent Model status per profile, plus jobs the dashboard started (polled while one runs)."""
+    return {"bots": _agent_model_statuses()}
+
+
+@router.post("/agent-model/enable")
+def enable_agent_model(body: dict = Body(...)):
+    """``{bots: [names]}`` (a rule's members or Unassigned): install/update/enable Agent Model in each
+    profile that is not active yet, through ``hermes -p <profile> plugins ...`` in the background."""
+    names = body.get("bots")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise HTTPException(status_code=400, detail="bots must be a non-empty list of bot names")
+    homes, _ = _profile_homes()
+    unknown = [n for n in names if n not in homes]
+    if unknown:
+        raise HTTPException(status_code=404, detail="unknown bot: " + ", ".join(unknown))
+    started = profile_enable.start({n: homes[n] for n in dict.fromkeys(names)})
+    return {"started": started, "bots": _agent_model_statuses(names)}
 
 
 @router.post("/reorder")

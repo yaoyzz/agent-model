@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Enable Agent Model** per group: a rule card or Unassigned shows the button when any of its agents lacks Agent Model, has it switched off, or runs an older revision. It installs (at the dashboard's revision) or enables the plugin in those profiles through `hermes -p <agent> plugins ...`, polls until done, and reports success or the CLI error per agent.
+- **Fix: Account Config order went stale while agents worked.** Only default-profile sessions re-ranked the shared pool, so planner, reviewer and Kanban sessions kept picking the stale first login (for example one with 6% session quota left). Every profile that borrows the shared pool now re-ranks it at session boundaries, writing only the root's priorities in the root's scope. Profiles with their own logins are untouched.
+- A minimized rule or Unassigned rail shows running/total agents (`2/3`), green while any agent runs.
+
 - Show simultaneous turns, hidden-account activity, the rotation count, and worker-only Claude Code usage. The token toggle now covers both account and agent totals.
 - Check parking independently of optional sign-in and timer functions. Explain ownership restrictions and distinguish external logins.
 - Send explicit Codex and Anthropic account limits through Hermes' credential rotation before model fallback.

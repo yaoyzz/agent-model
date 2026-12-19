@@ -65,10 +65,12 @@
       bots: bots.map(b => {
         const rule = rules.find(r => r.bots.includes(b.name))
         const drift = b.name === 'reviewer'
-        return { ...b, primary_key: k(b.primary), fallback_keys: b.fallbacks.map(k), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '' }
+        return { ...b, primary_key: k(b.primary), fallback_keys: b.fallbacks.map(k), rule_id: rule ? rule.id : null, in_sync: rule ? !drift : null, config_error: '', agent_model: agentModel[b.name] || { status: 'active' } }
       }),
       health, catalog_pending: false, backend_version: (Page && Page.version) || ''
     })
+    // Agent Model per profile (preview): reviewer lacks it, usage-checker has it switched off.
+    const agentModel = { reviewer: { status: 'missing' }, 'usage-checker': { status: 'disabled' } }
     // Preview fixtures only. Actions below never access the user's Hermes pool.
     let accounts = ['Personal', 'Work'].map((label, i) => ({
       id: 'preview' + i, label, provider: i ? 'anthropic' : SOL.provider, status: i ? 'Available' : 'Active',
@@ -111,6 +113,14 @@
         'storage-manager': { last_7_days: null, total: null },
         'cache-refresher': { last_7_days: 0, total: 204000 }
       } }
+      if (path === '/agent-model') return { bots: agentModel }
+      if (path === '/agent-model/enable') {
+        for (const n of body.bots) {
+          agentModel[n] = { ...(agentModel[n] || {}), job: 'running' }
+          setTimeout(() => { agentModel[n] = { status: 'active' } }, 3000)
+        }
+        return { started: body.bots, bots: Object.fromEntries(body.bots.map(n => [n, agentModel[n]])) }
+      }
       if (path === '/assign') {
         rules = rules.map(r => ({ ...r, bots: r.bots.filter(n => n !== body.bot).concat(r.id === body.rule_id ? [body.bot] : []) }))
         const rule = rules.find(r => r.id === body.rule_id)

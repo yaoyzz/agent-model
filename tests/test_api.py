@@ -341,6 +341,35 @@ class ApiTests(unittest.TestCase):
     def test_apply_losing_rule_only_changes_its_unique_members(self):
         self._check_losing_rule(edit=False)
 
+    def test_agent_model_status_and_enable_route(self):
+        pe = self.api.profile_enable
+        _write(self.home / "profiles" / "beta" / "plugins" / "agent-model" / "plugin.yaml", "name: agent-model\n")
+        bots = {b["name"]: b for b in self.client.get("/api/plugins/agent-model/state").json()["bots"]}
+        self.assertEqual(bots["alpha"]["agent_model"]["status"], "missing")
+        self.assertEqual(bots["beta"]["agent_model"]["status"], "disabled")
+        calls = []
+
+        def runner(name, args):
+            calls.append((name, args))
+            return False, "no network in tests"
+
+        real_start = pe.start
+        with patch.object(pe, "start", lambda targets: real_start(targets, runner=runner, wait=True)):
+            r = self.client.post("/api/plugins/agent-model/agent-model/enable", json={"bots": ["alpha", "beta"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sorted(r.json()["started"]), ["alpha", "beta"])
+        self.assertEqual(dict(calls)["beta"], ["plugins", "enable", "agent-model"])
+        self.assertEqual(dict(calls)["alpha"][:2], ["plugins", "install"])
+        status = self.client.get("/api/plugins/agent-model/agent-model").json()["bots"]
+        self.assertEqual(status["alpha"]["job"], "failed")
+        self.assertEqual(status["alpha"]["error"], "no network in tests")
+        # Nothing was written by the dashboard itself.
+        self.assertNotIn("plugins", (self.home / "profiles" / "beta" / "config.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(self.client.post("/api/plugins/agent-model/agent-model/enable",
+                                          json={"bots": ["ghost"]}).status_code, 404)
+        self.assertEqual(self.client.post("/api/plugins/agent-model/agent-model/enable",
+                                          json={"bots": []}).status_code, 400)
+
     def test_full_flow(self):
         state = self.client.get(self.url("/state?wait=1")).json()
         names = sorted(b["name"] for b in state["bots"])

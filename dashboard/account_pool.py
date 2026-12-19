@@ -327,28 +327,65 @@ def rank_available(entries, model):
     return [r['entry'] for r in ranked + unknown + [r for r in rows if r['exhausted']]]
 
 
+def _shared_order_block(root):
+    """Why the active scope may not reorder the root's shared pool, or ``None``.
+
+    A priority update rewrites the root's existing rows with new ``priority`` values only. It
+    never loads, seeds or hydrates a credential, so it needs the root's *store*, not the
+    root's secret scope: callers enter ``home_scope(root)`` first, from any profile.
+    """
+    try:
+        from hermes_constants import get_hermes_home
+        if Path(get_hermes_home()).resolve() != Path(root).resolve():
+            return 'The shared pool belongs to the default profile.'
+    except (Exception, SystemExit):
+        return 'Account priority is unavailable in this Hermes version.'
+    return None
+
+
+def _borrows_shared(provider):
+    """Whether the active profile selects *provider* from the root's pool with ``fill_first``.
+
+    Named profiles with no rows of their own read the root's rows through Hermes' fallback, in
+    the root's order. A profile with its own logins (a private pool) is left alone, and so is
+    any other selection strategy.
+    """
+    from agent.credential_pool import _profile_owns_pool_provider, get_pool_strategy
+    return get_pool_strategy(provider) == 'fill_first' and not _profile_owns_pool_provider(provider)
+
+
 def prioritize_shared(model=None):
     """Prepare fill_first at session boundaries, never from a dashboard GET.
 
-    Keep the shared store owner and companion lock. No model pins, forced
-    rotation, new scheduler, or writes on a missing/ambiguous quota reading.
+    Runs for the default profile and for every profile that borrows the shared pool (planner,
+    reviewer, Kanban workers): they all select from the root's order, so each of their
+    sessions refreshes it. Keep the shared store owner and companion lock. No model pins,
+    forced rotation, new scheduler, or writes on a missing/ambiguous quota reading.
     """
     from hermes_cli.config import load_config_readonly
-    from hermes_constants import get_default_hermes_root
+    from hermes_constants import get_default_hermes_root, get_hermes_home
 
-    root = get_default_hermes_root()
-    if management_block(root):
-        return
-    api = companion(root)
+    root = Path(get_default_hermes_root()).resolve()
+    home = Path(get_hermes_home()).resolve()
+    # The selecting profile's route and pool ownership, read before switching to the root.
     route = load_config_readonly().get('model') or {}
     default = route.get('default') if isinstance(route, dict) else None
-    # Other agents and fallback routes can use a different provider from the
-    # dashboard owner. Prepare each independently. Native selection still filters
-    # the resulting order by the exact requested model and endpoint at pick time.
-    for provider in USAGE_PROVIDERS:
-        with _priority_locks[provider]:
-            _latest_model[root, provider] = model or default
-            _prioritize_provider(root, api, provider, model or default)
+    providers = [p for p in USAGE_PROVIDERS if home == root or _borrows_shared(p)]
+    if not providers:
+        return
+    # Rank and write in the root's scope: its store, its usage slots (shared with the
+    # Account Config page) and its companion. A profile-scoped write would fork the pool.
+    with home_scope(root):
+        if _shared_order_block(root):
+            return
+        api = companion(root)
+        # Other agents and fallback routes can use a different provider from the
+        # dashboard owner. Prepare each independently. Native selection still filters
+        # the resulting order by the exact requested model and endpoint at pick time.
+        for provider in providers:
+            with _priority_locks[provider]:
+                _latest_model[root, provider] = model or default
+                _prioritize_provider(root, api, provider, model or default, home=home)
 
 
 # Native usage refreshes run serially in a background worker. A later session
@@ -360,26 +397,32 @@ _priority_locks = {provider: threading.Lock() for provider in USAGE_PROVIDERS}
 _latest_model = {}
 
 
-def _after_refresh(threads, root, provider):
+def _after_refresh(threads, root, provider, home=None):
     import logging
     try:
         for worker in threads:
             worker.join(timeout=90)
             if worker.is_alive():
                 return
-        if management_block(root):
+        # Started inside home_scope(root): this copied context is the root's.
+        if _shared_order_block(root):
             return
         from pm.plugins_state import _enabled_from_config, read_home_selection
-        enabled = _enabled_from_config(read_home_selection(root) or {}, root / 'plugins')
-        if any(name == 'agent-model' and tree is not None for name, tree in enabled):
-            with _priority_locks[provider]:
-                model = _latest_model.get((root, provider))
-                _prioritize_provider(root, companion(root), provider, model, refresh=False)
+        # Stop once Agent Model is disabled where the request came from (and at the root).
+        for scope in dict.fromkeys(Path(h) for h in (root, home or root)):
+            enabled = _enabled_from_config(read_home_selection(scope) or {}, scope / 'plugins')
+            if any(name == 'agent-model' and tree is not None for name, tree in enabled):
+                break
+        else:
+            return
+        with _priority_locks[provider]:
+            model = _latest_model.get((root, provider))
+            _prioritize_provider(root, companion(root), provider, model, refresh=False)
     except (Exception, SystemExit) as exc:
         logging.getLogger(__name__).debug('Deferred priority unchanged (%s)', type(exc).__name__)
 
 
-def _prioritize_provider(root, api, provider, model, *, refresh=True):
+def _prioritize_provider(root, api, provider, model, *, refresh=True, home=None):
     from agent.account_usage_cache import refresh_account_usage_entries_async
     from agent.credential_pool import PooledCredential, get_pool_strategy
     from agent.credential_pool_selection import eligible_pool_entries
@@ -404,7 +447,7 @@ def _prioritize_provider(root, api, provider, model, *, refresh=True):
         if any(worker.is_alive() for worker in threads):
             # One completion per native batch, not a timer. Re-read the pool
             # in the initiating context; don't capture rows or credentials.
-            threading.Thread(target=copy_context().run, args=(_after_refresh, threads, root, provider),
+            threading.Thread(target=copy_context().run, args=(_after_refresh, threads, root, provider, home),
                              name='agent-model-priority', daemon=True).start()
             if any(cold):
                 return
@@ -412,7 +455,7 @@ def _prioritize_provider(root, api, provider, model, *, refresh=True):
     # companion just to order existing rows. Take locks in management order.
     from hermes_cli.auth import _auth_store_lock, write_credential_pool
     with api._exclusive() if api is not None else nullcontext():
-        if management_block(root) or get_pool_strategy(provider) != 'fill_first':
+        if _shared_order_block(root) or get_pool_strategy(provider) != 'fill_first':
             return
         parked = (api.core._read_parked() if api is not None else
                   _json(root / 'account-pool-parking.json', 1 << 20).get('parked', []))
@@ -433,7 +476,7 @@ def _prioritize_provider(root, api, provider, model, *, refresh=True):
         ids = {e.id for e in rows}
         target = [next(order) if e.id in ids else e.id for e in sorted(entries, key=lambda e: e.priority)]
         with _auth_store_lock(timeout_seconds=0.5):
-            if management_block(root) or read_credential_pool(provider) != raw:
+            if _shared_order_block(root) or read_credential_pool(provider) != raw:
                 return  # A concurrent update wins; use the next event instead.
             write_credential_pool(provider, [dict(by_id[key], priority=i) for i, key in enumerate(target)])
 

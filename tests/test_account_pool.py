@@ -140,8 +140,12 @@ class PoolApiTests(unittest.TestCase):
             self.assertEqual(picked('blocked'), 'large')
             hooks['on_session_start'](model='claude-opus-5')
             self.assertEqual(picked('claude-opus-5'), 'large')
+            (self.home / 'profiles' / 'unrelated').mkdir(parents=True)
             with self.api.account_pool.home_scope(self.home / 'profiles' / 'unrelated'):
                 hooks['on_session_start'](model='claude-sonnet-5')
+            # A worker that borrows the shared pool selects in its order, so its session ranks it too.
+            self.assertEqual(picked('claude-sonnet-5'), 'soon')
+            hooks['on_session_start'](model='claude-opus-5')
             self.assertEqual(picked('claude-sonnet-5'), 'large')
             hooks['post_gateway_admission']()
             self.assertEqual(picked('claude-sonnet-5'), 'soon')
@@ -219,6 +223,98 @@ class PoolApiTests(unittest.TestCase):
                 assert choice is not None
                 self.assertEqual(choice.id, winner)
             self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], expected)
+
+    def _shared_codex_pool(self, hours=(50, 2)):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.account_usage_cache import _identity_id_for, remember_account_usage
+        from agent.credential_pool import PooledCredential
+        provider = 'openai-codex'
+        self.home.joinpath('config.yaml').write_text('plugins:\n  enabled: [agent-model]\n', encoding='utf-8')
+        now = datetime.now(timezone.utc)
+        entries = []
+        for i, left in enumerate(hours):
+            entry = PooledCredential(provider, f'id{i}', f'fixture{i}', 'oauth', i, 'manual', f'fixture-{i}')
+            entries.append(entry.to_dict())
+            # Readings land in the root's slots, as the Account Config page sees them.
+            snap = AccountUsageSnapshot(provider, 'test', now, windows=(
+                AccountUsageWindow('Weekly', 50, now + timedelta(hours=left)),))
+            remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, entry))
+        auth.write_credential_pool(provider, entries)
+        return provider
+
+    def _worker(self, name='planner'):
+        home = self.home / 'profiles' / name
+        home.mkdir(parents=True)
+        home.joinpath('config.yaml').write_text('plugins:\n  enabled: [agent-model]\n', encoding='utf-8')
+        return home
+
+    def test_named_profile_session_ranks_the_shared_pool_it_borrows(self):
+        """Workers (planner, reviewer, Kanban) select from the root's pool, so their sessions must rank it."""
+        import json
+        pool = self.api.account_pool
+        provider = self._shared_codex_pool()
+        worker = self._worker()
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            with pool.home_scope(worker):
+                pool.prioritize_shared('requested')
+                from agent.credential_pool import load_pool
+                choice = load_pool(provider).choose(model='requested')
+                assert choice is not None
+                self.assertEqual(choice.id, 'id1')
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['id1', 'id0'])
+        # The worker keeps borrowing: no private copy of the shared logins.
+        store = worker / 'auth.json'
+        rows = json.loads(store.read_text(encoding='utf-8')).get('credential_pool', {}) if store.exists() else {}
+        self.assertFalse(rows.get(provider))
+
+    def test_profile_with_its_own_logins_leaves_both_pools_alone(self):
+        pool = self.api.account_pool
+        provider = self._shared_codex_pool()
+        worker = self._worker()
+        with pool.home_scope(worker):
+            auth.write_credential_pool(provider, [
+                {'id': f'own{i}', 'label': f'own{i}', 'auth_type': 'oauth', 'priority': i, 'source': 'manual',
+                 'access_token': f'fixture-own{i}'} for i in range(2)])
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+            with pool.home_scope(worker):
+                pool.prioritize_shared('requested')
+                self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['own0', 'own1'])
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['id0', 'id1'])
+
+    def test_named_profile_deferred_refresh_ranks_the_shared_pool(self):
+        import threading
+        pool = self.api.account_pool
+        provider = self._shared_codex_pool()
+        worker = self._worker()
+        plugin_dir = self.home / 'plugins' / 'agent-model'
+        plugin_dir.mkdir(parents=True)
+        shutil.copy(PATH.parents[1] / 'plugin.yaml', plugin_dir)
+        from agent import account_usage_cache
+        slots = dict(account_usage_cache._snapshots)
+        account_usage_cache._snapshots.clear()  # cold: the readings arrive with the refresh
+        release, applied = threading.Event(), threading.Event()
+        def refresh():
+            release.wait(5)
+            account_usage_cache._snapshots.update(slots)
+        worker_thread = threading.Thread(target=refresh)
+        worker_thread.start()
+        save = auth.write_credential_pool
+        def record(*args, **kwargs):
+            result = save(*args, **kwargs)
+            applied.set()
+            return result
+        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[worker_thread]), \
+                patch.object(auth, 'write_credential_pool', side_effect=record):
+            try:
+                with pool.home_scope(worker):
+                    pool.prioritize_shared('requested')
+                self.assertFalse(applied.is_set())
+            finally:
+                release.set()
+                worker_thread.join(3)
+            self.assertTrue(applied.wait(3), 'a worker session must rank the shared pool once its refresh lands')
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['id1', 'id0'])
 
     def test_codex_other_model_cooldown_does_not_hide_top_choice(self):
         from datetime import datetime, timedelta, timezone

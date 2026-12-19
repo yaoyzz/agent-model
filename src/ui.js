@@ -20,6 +20,7 @@ function createAgentModelApp(env) {
   const STYLE_ID = 'agent-model-style'
   const POLL_MS = 30000
   const ACTIVITY_MS = 5000
+  const ENABLE_POLL_MS = 2000
   const CHECK_DEBOUNCE_MS = 650
 
   // Bot / rule card being dragged. Kept outside React: dragover handlers cannot read dataTransfer
@@ -73,6 +74,39 @@ function createAgentModelApp(env) {
     const label = (folded ? 'Expand ' : 'Minimize ') + name
     return h(Btn, { className: 'bm-fold', variant: 'ghost', title: label,
       'aria-label': label, 'aria-expanded': !folded, onClick: toggle }, folded ? '›' : '‹')
+  }
+
+  // A minimized column hides its chips, so its badge carries the activity: running/total,
+  // green while any member runs. Expanded, the chips show it and the badge is the total.
+  function MemberCount({ bots, folded }) {
+    if (!folded) return h('span', { className: 'bm-count' }, bots.length)
+    const running = bots.filter(b => b.running).length
+    return h('span', {
+      className: cx('bm-count', running > 0 && 'bm-count--running'),
+      title: running + ' of ' + bots.length + (bots.length === 1 ? ' agent' : ' agents') + ' running'
+    }, running + '/' + bots.length)
+  }
+
+  // Agents whose profile does not run Agent Model still follow the rule's models, but their sessions
+  // neither re-rank the shared account pool nor rotate accounts on a limit. One click per group fixes it.
+  const AM_WHY = { missing: 'not installed', outdated: 'older version', disabled: 'installed but off' }
+  function AgentModelBar({ bots, busy, onEnable }) {
+    const pending = bots.filter(b => b.agent_model && b.agent_model.status && b.agent_model.status !== 'active')
+    if (!pending.length) return null
+    const running = pending.some(b => b.agent_model.job === 'running')
+    const failed = pending.filter(b => b.agent_model.job === 'failed')
+    const detail = pending.map(b => botLabel(b) + ' (' + (AM_WHY[b.agent_model.status] || b.agent_model.status) +
+      (b.agent_model.job === 'failed' && b.agent_model.error ? ': ' + b.agent_model.error : '') + ')').join(', ')
+    const n = pending.length
+    return h('div', { className: cx('bm-am', failed.length && 'bm-am--failed') },
+      h('span', { className: 'bm-am-text', title: detail },
+        running ? 'Enabling Agent Model\u2026'
+          : failed.length ? 'Could not enable Agent Model for ' + failed.map(botLabel).join(', ')
+            : 'Ranking off for ' + n + (n === 1 ? ' agent' : ' agents')),
+      h(Btn, {
+        variant: failed.length ? 'warn' : 'primary', disabled: busy || running,
+        title: 'Install or turn on Agent Model in: ' + detail, onClick: () => onEnable(pending)
+      }, running ? 'Enabling\u2026' : (failed.length ? 'Retry' : 'Enable Agent Model')))
   }
 
   function errorText(err) {
@@ -628,7 +662,7 @@ function createAgentModelApp(env) {
     h('div', { className: 'bm-card-head' },
       h('div', { className: 'bm-card-title' },
         h('span', { className: 'bm-ellipsis' }, rule.name),
-        h('span', { className: 'bm-count' }, members.length)),
+        h(MemberCount, { bots: members, folded })),
       h('div', { className: 'bm-card-tools' },
         drifted ? h(Btn, { variant: 'warn', icon: '\u21BB', disabled: busy, title: drifted + ' bot(s) drifted from this rule. Re-apply the rule to them.', onClick: () => props.onApply(rule) }, 'Apply') : null,
         h(Btn, { variant: 'ghost', disabled: busy, title: 'Edit rule', onClick: () => props.onEdit(rule) }, 'Edit'),
@@ -638,6 +672,7 @@ function createAgentModelApp(env) {
     fbs.length
       ? fbs.map((r, i) => h(ModelLine, { key: 'fb' + i, label: fbs.length > 1 ? 'Fallback ' + (i + 1) : 'Fallback', route: r, health: health[fkeys[i]] }))
       : h(ModelLine, { label: 'Fallback', route: null, health: null }),
+    h(AgentModelBar, { bots: members, busy, onEnable: props.onEnableAgentModel }),
     h('div', { className: 'bm-chips' },
       members.length
         ? members.map(b => props.renderChip(b, rule))
@@ -652,9 +687,10 @@ function createAgentModelApp(env) {
       'aria-label': 'Unassigned bots'
     }, zone),
     h('div', { className: 'bm-card-head' },
-      h('div', { className: 'bm-card-title' }, 'Unassigned', h('span', { className: 'bm-count' }, props.bots.length)),
+      h('div', { className: 'bm-card-title' }, 'Unassigned', h(MemberCount, { bots: props.bots, folded })),
       h(FoldButton, { name: 'Unassigned', folded, toggle })),
     h('p', { className: 'bm-hint' }, 'Bots here keep the model they have now. Drag one onto a rule to apply it, or onto empty space to make a new rule from its models.'),
+    h(AgentModelBar, { bots: props.bots, busy: props.busy, onEnable: props.onEnableAgentModel }),
     h('div', { className: 'bm-chips' },
       props.bots.length
         ? props.rank(props.bots).map(b => props.renderChip(b, null))
@@ -1738,6 +1774,41 @@ function createAgentModelApp(env) {
       reorder(moveRule(ids, id, ids[j], d > 0))
     }, [state, reorder])
 
+    // Agent Model per profile: the button starts Hermes CLI jobs in the backend; poll while any runs.
+    const mergeAgentModel = useCallback(statuses => {
+      if (!statuses || !alive.current) return
+      setState(s => s && Object.assign({}, s, {
+        bots: s.bots.map(b => Object.prototype.hasOwnProperty.call(statuses, b.name) ? Object.assign({}, b, { agent_model: statuses[b.name] }) : b)
+      }))
+    }, [])
+    const enableAgentModel = useCallback(group => {
+      request('/agent-model/enable', { method: 'POST', body: { bots: group.map(b => b.name) } })
+        .then(res => mergeAgentModel(res && res.bots))
+        .catch(err => toast('error', 'Could not enable Agent Model: ' + errorText(err)))
+    }, [mergeAgentModel, toast])
+    const enabling = useMemo(() => (state ? state.bots : []).filter(b => b.agent_model && b.agent_model.job === 'running')
+      .map(b => b.name).sort().join('\u0000'), [state])
+    const watched = useRef(new Set())
+    useEffect(() => {
+      if (!enabling) return
+      for (const n of enabling.split('\u0000')) watched.current.add(n)
+      const t = window.setInterval(() => {
+        request('/agent-model').then(res => {
+          const statuses = res && res.bots
+          if (!statuses || !alive.current) return
+          mergeAgentModel(statuses)
+          for (const name of Array.from(watched.current)) {
+            const s = statuses[name]
+            if (!s || s.job === 'running') continue
+            watched.current.delete(name)
+            if (s.job === 'failed') toast('error', 'Agent Model was not enabled for ' + name + (s.error ? ': ' + s.error : ''))
+            else if (s.status === 'active') toast('ok', 'Agent Model is on for ' + name + ' \u2014 its next session ranks models and accounts')
+          }
+        }).catch(() => {})
+      }, ENABLE_POLL_MS)
+      return () => window.clearInterval(t)
+    }, [enabling, mergeAgentModel, toast])
+
     const deleteRule = useCallback(rule => {
       mutate('/rules/' + encodeURIComponent(rule.id), { method: 'DELETE' }, 'Rule \u201C' + rule.name + '\u201D deleted').catch(() => {})
       setConfirm(null)
@@ -1778,12 +1849,12 @@ function createAgentModelApp(env) {
       })
       const rank = list => rankBots(list, usage)
       body = h('div', { className: 'bm-body' },
-        h(UnassignedColumn, { bots: view.unassigned, renderChip, rank, filtered: Boolean(filter.trim()), onMove: move }),
+        h(UnassignedColumn, { bots: view.unassigned, renderChip, rank, filtered: Boolean(filter.trim()), onMove: move, busy, onEnableAgentModel: enableAgentModel }),
         h('div', { className: 'bm-rules' },
           state.rules.map(r => h(RuleCard, {
             key: r.id, rule: r, renderChip, rank, filtered: Boolean(filter.trim()), bots: view.byName, health: state.health, busy,
             onMove: move, onEdit: rule => setEditor({ rule }), onDelete: rule => setConfirm(rule), onApply: applyRule,
-            onReorder: dropRule, onStep: stepRule
+            onReorder: dropRule, onStep: stepRule, onEnableAgentModel: enableAgentModel
           })),
           h('button', { type: 'button', className: cx('bm-card', 'bm-card--new', createOver && 'bm-card--drop'), onClick: () => setEditor({ rule: null }) },
             h('span', { className: 'bm-plus', 'aria-hidden': 'true' }, '+'),
@@ -1917,7 +1988,12 @@ const AGENT_MODEL_CSS = `
 .bm-folded > :not(.bm-card-head), .bm-folded .bm-card-tools > :not(.bm-fold) { display: none; }
 .bm-folded > .bm-card-head { flex-direction: column-reverse; justify-content: flex-end; margin: 0; }
 .bm-folded .bm-card-title { writing-mode: vertical-rl; font-size: 13px; max-height: 210px; }
-.bm-folded .bm-count { writing-mode: horizontal-tb; padding: 0 4px; }
+.bm-folded .bm-count { writing-mode: horizontal-tb; padding: 0 3px; font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bm-am { display: flex; align-items: center; gap: 8px; margin: 8px 0 2px; padding: 6px 8px; border: 1px dashed var(--bm-border); border-radius: 8px; font-size: 12px; }
+.bm-am-text { flex: 1; min-width: 0; color: var(--bm-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bm-am--failed { border-color: color-mix(in srgb, var(--bm-warn-c) 60%, transparent); }
+.bm-am .bm-btn { flex: none; }
+.bm-count--running { color: var(--bm-ok-c); border-color: color-mix(in srgb, var(--bm-ok-c) 55%, transparent); background: color-mix(in srgb, var(--bm-ok-c) 12%, transparent); }
 .bm-btn.bm-fold { width: 26px; padding: 0; font-size: 20px; line-height: 1; }
 .bm-model { padding: 6px 0; border-top: 1px solid var(--bm-border); }
 .bm-model-row { display: flex; align-items: center; gap: 8px; min-width: 0; }

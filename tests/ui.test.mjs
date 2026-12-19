@@ -124,9 +124,13 @@ function makeBackend() {
       rules = body.order.map(id => byId.get(id)).filter(Boolean).concat(rules.filter(r => !body.order.includes(r.id)))
       return { state: state(), applied: [] }
     }
+    if (path === '/agent-model') return { bots: backend.agentModel() }
+    if (path === '/agent-model/enable') return backend.enableAgentModel(body)
     throw new Error('404: {"detail":"no route ' + path + '"}')
   }
   const backend = { calls, handle, snapshot: s => s, activity: () => ({ running: ['alpha'], current: { alpha: SOL } }), slowState: false, backendVersion: VERSION }
+  backend.agentModel = () => ({})
+  backend.enableAgentModel = () => { throw new Error('404: {"detail":"no route"}') }
   backend.accounts = () => ({ accounts: [], signin: [], management: false })
   backend.usage = () => ({ usage: {
     alpha: { last_7_days: 84210, total: 1320865 },
@@ -585,6 +589,83 @@ test('Agent Config starts with a thin Unassigned rail and independently collapsi
   await act(async () => { fire(chip(un, 'beta'), 'dragstart'); fire(rule, 'drop') })
   await waitFor(() => chip(rule, 'beta'), 'drop onto minimized rule')
   assert.ok(rule.classList.contains('bm-folded'))
+})
+
+test('a minimized rule shows running/total agents, green while any of them runs', async t => {
+  const backend = makeBackend()
+  let tick
+  const set = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms !== 5000) return set(fn, ms)
+    tick = fn
+    return 5000
+  })
+  const page = await mount(t, backend)
+  const rule = card(page, 'Smart')
+  const count = () => rule.querySelector('.bm-count')
+  assert.equal(count().textContent, '1', 'expanded: plain total')
+  assert.ok(!count().classList.contains('bm-count--running'))
+  await act(async () => rule.querySelector('button[aria-expanded]').click())
+  assert.equal(count().textContent, '1/1')
+  assert.ok(count().classList.contains('bm-count--running'), 'green while an agent runs')
+  assert.match(count().getAttribute('title'), /1 of 1 agent running/)
+  const un = page.querySelector('.bm-unassigned')
+  assert.equal(un.querySelector('.bm-count').textContent, '0/2', 'the minimized Unassigned rail counts the same way')
+  assert.ok(!un.querySelector('.bm-count').classList.contains('bm-count--running'))
+  await act(async () => { fire(chip(un, 'beta'), 'dragstart'); fire(rule, 'drop') })
+  await waitFor(() => count().textContent === '1/2', 'idle member joins the total')
+  backend.activity = () => ({ running: ['alpha', 'beta'], current: {} })
+  await act(async () => { tick() })
+  await waitFor(() => count().textContent === '2/2', 'second agent starts running')
+  backend.activity = () => ({ running: [], current: {} })
+  await act(async () => { tick() })
+  await waitFor(() => count().textContent === '0/2', 'nothing running')
+  assert.ok(!count().classList.contains('bm-count--running'), 'not green when idle')
+})
+
+test('Enable Agent Model turns on model and account ranking for a rule group', async t => {
+  const backend = makeBackend()
+  const am = { default: { status: 'disabled', revision: null }, alpha: { status: 'missing', revision: null }, beta: { status: 'active', revision: 'r' } }
+  backend.snapshot = s => ({ ...s, bots: s.bots.map(b => ({ ...b, agent_model: am[b.name] })) })
+  backend.agentModel = () => am
+  backend.enableAgentModel = body => {
+    for (const n of body.bots) am[n] = { ...am[n], job: 'running', error: '' }
+    return { started: body.bots, bots: Object.fromEntries(body.bots.map(n => [n, am[n]])) }
+  }
+  let poll
+  const set = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms !== 2000) return set(fn, ms)
+    poll = fn
+    return 2000
+  })
+  const page = await mount(t, backend)
+  const rule = card(page, 'Smart')
+  const bar = () => rule.querySelector('.bm-am')
+  const button = () => bar().querySelector('button')
+  assert.match(bar().textContent, /Ranking off for 1 agent/)
+  assert.match(button().getAttribute('title'), /Alpha Bot \(not installed\)/)
+  assert.equal(button().textContent, 'Enable Agent Model')
+  assert.ok(page.querySelector('.bm-unassigned .bm-am'), 'Unassigned has its own button (default is off)')
+
+  await act(async () => button().click())
+  assert.deepEqual(backend.calls.find(c => c.path === '/agent-model/enable').body, { bots: ['alpha'] })
+  await waitFor(() => button().textContent === 'Enabling\u2026', 'job running')
+  assert.ok(button().disabled)
+
+  am.alpha = { status: 'missing', revision: null, job: 'failed', error: 'Access is denied' }
+  await act(async () => { poll() })
+  await waitFor(() => button().textContent === 'Retry', 'failure offers a retry')
+  assert.match(bar().textContent, /Could not enable Agent Model for Alpha Bot/)
+  assert.match(button().getAttribute('title'), /Access is denied/)
+  await waitFor(() => /not enabled for alpha: Access is denied/.test(page.textContent), 'failure toast')
+
+  await act(async () => button().click())
+  await waitFor(() => button().textContent === 'Enabling\u2026', 'retry running')
+  am.alpha = { status: 'active', revision: 'r' }
+  await act(async () => { poll() })
+  await waitFor(() => !rule.querySelector('.bm-am'), 'bar disappears once every member is active')
+  await waitFor(() => /Agent Model is on for alpha/.test(page.textContent), 'success toast')
 })
 
 test('reset countdowns use session hours/minutes and weekly days/hours, refreshing as time passes', async t => {
