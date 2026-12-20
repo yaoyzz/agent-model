@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Show a smaller agent settings button plus Plugins and Routines tabs with explicit confirmation for independent changes.
+- Widen the rule editor and put provider, model, Effort and shared Fast mode on one line when space permits.
+- Show a task override separately from the profile default when the active Kanban admission, task pin and measured route agree.
+
+- Add a settings gear to every agent card. Show Thinking and shared Fast selectors directly under eligible models, without waiting for the remote catalog.
+- Allow confirmed removal of independent manual logins from the default profile without Account Pool. Keep failed confirmations visible and protect the last usable login.
+
 - Right-click an agent or press Shift+F10 to edit its display name, description, SOUL.md and skill toggles without changing its profile ID.
 - Review model substitutions before saving. Title-only edits no longer resend routes; outdated rule editors get a conflict instead of overwriting a newer choice.
 - Open the shared Fast mode setting from any eligible model. Account Config no longer treats missing usage as proof of availability.

@@ -10,7 +10,7 @@ A Hermes Agent plugin for managing **which model each bot uses** without editing
 > - Running agents are listed first, then the busiest agents over the last seven days.
 > - Click the chart icon next to **Filter bots** to show token counts on every agent card (7 days above total). Hover over a card for the labelled, exact counts.
 > - A running agent shows the model it is using right now.
-> - Each rule model can set a **thinking level**.
+> - Each rule model can set a **effort level**.
 > - Drag a rule card by its blank space to reorder rules.
 >
 > Backups now keep only non-secret routing fields, and config changes write only the keys a rule owns.
@@ -37,7 +37,10 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 ## Activity and usage
 
-- **Right-click an agent** (or focus it and press **Shift+F10**) to configure its display name, description, `SOUL.md` and enabled skills. The profile ID, chats and rule membership stay the same. Start a new chat to use updated instructions.
+- **Task override** identifies a live Kanban run when its owner admission matches the profile and session, and the current task pin matches the live model. Click it to compare the route with the agent default and see the command to restore profile routing on the next dispatch. A configured fallback by itself does not prove a task override. Nothing is cleared automatically.
+- In **Configure agent**, **Plugins** enables or disables local plugins through Hermes, which may sync dependencies. Providers, shared links, and plugins requiring separate approval are not editable here. **Routines** lists scheduled jobs and offers pause, resume and schedule editing where supported. Confirm each change separately. Save or discard any profile edits first. Closing the window does not undo confirmed changes.
+
+- Click the **settings gear** on an agent card (or right-click it or press **Shift+F10**) to configure its display name, description, `SOUL.md` and enabled skills. The profile ID, chats and rule membership stay the same. Start a new chat to use updated instructions.
 - Agents appear even if they have no Hermes group. Those without a model rule appear in **Unassigned**. Search by the bot title shown in Hermes or its profile ID.
 - The page checks for active turns every five seconds. An online gateway alone does not trigger the ring. Reduced-motion settings keep the ring still. Turns without a recorded lease may not appear.
 - **Order:** in every rule card and in *Unassigned*, running agents come first, then the rest by seven-day token usage, most first. Agents with equal or unknown counts keep board order.
@@ -52,9 +55,9 @@ The header shows **(verified active or available / total logins)** across visibl
 
 **Live assignments.** The rule board and account rows use the same five-second activity snapshot. The latest main-call model wins over the configured model and older tracker readings. Each live conversation follows its compression continuations, not forks. A recent tracker account ID takes priority. If tracking is missing and the profile has just one account for that provider in the shared pool, the row shows **(inferred)**. For a measured native Anthropic call without a pool row, an inferred match requires the worker’s read-only fallback to match the visible Claude Code login. Otherwise the agent and model appear under **Account unconfirmed**, not under a guessed account. For multi-login providers, **Tracking off** means the agent’s profile has no enabled Account Pool tracker. Without a reliable login ID the page does not assume the highest-ranked account handled the request. Concurrent turns on the same agent, model and account are counted together (×2, ×3, etc.). Running turns on hidden logins are listed without exposing those account names.
 
-For management, install and enable [hermes-account-pool](https://github.com/roqianjas/hermes-account-pool) 4.x. **Add Account** uses its existing Hermes OAuth flow for Anthropic and Codex. For other providers, add credentials in the terminal with `hermes auth add <provider>`; the dashboard never asks for a provider password or API key. **Park** keeps the login in Hermes and takes it out of future rotation. Unpark restores eligibility without clearing known model cooldowns, and an account-wide cooldown that is still running comes back. The only currently usable account for a provider cannot be parked. Adding, parking and unparking are available only when the dashboard runs as the default profile (the shared pool's owner), and only one Add Account sign-in runs at a time. If a sign-in is cancelled or fails, credential sources you removed earlier stay removed.
+For sign-in, parking and management of seeded logins, install and enable [hermes-account-pool](https://github.com/roqianjas/hermes-account-pool) 4.x. **Add Account** uses its existing Hermes OAuth flow for Anthropic and Codex. For other providers, add credentials in the terminal with `hermes auth add <provider>`; the dashboard never asks for a provider password or API key. **Park** keeps the login in Hermes and takes it out of future rotation. Unpark restores eligibility without clearing known model cooldowns, and an account-wide cooldown that is still running comes back. The only currently usable account for a provider cannot be parked. Adding, parking and unparking are available only when the dashboard runs as the default profile (the shared pool's owner), and only one Add Account sign-in runs at a time. If a sign-in is cancelled or fails, credential sources you removed earlier stay removed.
 
-The eye hides a row on this device; **Show hidden** brings it back. Hiding does not park an account. The trash button asks for confirmation before removing the exact login from the shared pool, not the provider's account. Deleting a seeded login suppresses its source in Hermes without deleting external credentials. Removing the last usable login is refused.
+The eye hides a row on this device; **Show hidden** brings it back. Hiding does not park an account. The trash button asks for confirmation before removing the exact login from the shared pool, not the provider's account. From the default profile, independent manual logins (including Codex browser sign-ins) can be removed without Account Pool, even if the provider no longer accepts the login. External credentials and parked entries cannot be removed this way. Deleting a seeded login suppresses its source in Hermes without deleting external credentials. Removing the last usable login is refused.
 
 **Account names.** Click the name or pencil, enter a display alias, and choose **Save**. Use **Reset to original** to revert. Aliases are shared between Desktop and the dashboard in `plugin-data/agent-model/account-aliases.json` and keyed by provider and account ID. They never rename the underlying login or its tracking label.
 
@@ -76,22 +79,22 @@ Hermes 1.0.6 has no plugin callback at the exact pick. A selection before refres
   another card to reorder rules, or focus the card and use the arrow keys. A drag that starts on a
   bot moves the bot, not the rule.
 - **Model changes**: saving a changed default, fallback or endpoint shows a review step before applying it. A name-only edit does not rewrite model settings. If another editor saved a newer rule, close and reopen yours before retrying.
-- **Fast mode**: click the Fast badge on any eligible model to open the shared speed selector. Hermes has one speed setting per agent, so the rule offers one menu across those models: *Keep agent setting* (no change), *Normal* or *Fast*. Fast can cost more and the selected account must have access. Choosing *Keep agent setting* does not undo a previous Fast selection; choose *Normal* to turn it off.
-- **Thinking level per model**: where available the **Thinking** menu offers *Default* (keep
+- **Fast mode**: in **Edit** or **New rule**, look beside each eligible model (below on narrow screens) for **Fast mode · shared** and **Effort**. These menus load independently of the online catalog. Hermes has one speed setting per agent, so all Fast menus in a rule share the same value: *Keep agent setting* (no change), *Normal* or *Fast*. Fast can cost more and the selected account must have access. Choosing *Keep agent setting* does not undo a previous Fast selection; choose *Normal* to turn it off.
+- **Effort per model**: where available the **Effort** menu offers *Default* (keep
   the agent's own `agent.reasoning_effort`), *Off*, or a level Hermes offers for that model
   (minimal … max/ultra). Hermes keys levels by model, so a rule cannot give one model two levels.
 - **Drag models in the rule editor**: the default and the fallbacks form one ordered list. Drag a
   model by its blank space or title onto another model's top or bottom half; dropping one above
   the default makes it the new default, and the old default becomes fallback 1. The ↑ / ↓ / ✕
   buttons do the same from the keyboard. Each model keeps its provider, model, base URL and
-  thinking level when it moves.
+  effort level when it moves.
 - **Guided pickers**: the provider list shows the accounts you're signed in to first (new rules
   start on your main one), then other providers by popularity. The model list shows that provider's
   available models, newest first. You can still type any id.
 - **Drag and drop** between *Unassigned* and rules. A small menu on each bot card does the same
   thing without dragging.
 - **Applies to real config**: assigning a bot sets `model.default` / `model.provider`,
-  `fallback_model` and the rule's thinking levels in that bot's `config.yaml`, through Hermes'
+  `fallback_model` and the rule's effort levels in that bot's `config.yaml`, through Hermes'
   keyed config writer. Other settings and comments are kept.
 - **Outdated-model warnings** for each rule model and each bot's current model:
 
@@ -186,15 +189,15 @@ Hermes tries a `fallback_providers:` chain (written by `hermes fallback add`) **
 rule's chain is the only one the bot uses; until then the card shows ↻. An empty
 `fallback_providers: []` is left alone.
 
-Thinking levels the rule sets are merged into `agent.reasoning_overrides`; other models' entries
+Effort levels the rule sets are merged into `agent.reasoning_overrides`; other models' entries
 and the agent's global `agent.reasoning_effort` are left alone:
 
 ```yaml
 agent:
   reasoning_effort: medium       # untouched: used by models without an override
   reasoning_overrides:
-    claude-opus-5-5: high        # rule default, Thinking: High
-    gpt-6.2-sol: low             # fallback, Thinking: Low
+    claude-opus-5-5: high        # rule default, Effort: High
+    gpt-6.2-sol: low             # fallback, Effort: Low
 ```
 
 - If the provider stays the same, the bot keeps its endpoint settings (`base_url`, `key_env`, …).
@@ -211,6 +214,7 @@ of whichever profile started it, but it manages **every** profile under the Herm
 |---|---|---|
 | `<root>/plugin-data/agent-model/rules.json`, `backups/` | shared by all | read/write |
 | each profile's `config.yaml` | all live profiles | rule settings for rule members; `skills.disabled` only on explicit agent save |
+| Plugin selection and routine schedules | one local profile at a time | confirmed separately through Hermes plugin and cron APIs; no installs or new jobs |
 | `profile.yaml`, `SOUL.md`, installed skills | one local profile at a time | agent editor under the default home only; skill files are read-only |
 | each profile's `state.db` | all live profiles | read-only (activity, current model, usage) |
 
@@ -240,6 +244,8 @@ The backend is mounted at `/api/plugins/agent-model/`:
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
 | GET | `/latest-chat?bot=<profile-id>` | most recently active nonempty local chat, including Bot Chat; returns only `id` and `bot_chat` |
+| GET | `/agent/plugins?bot=<profile-id>` or `/agent/routines?bot=<profile-id>` | local inventory and revision, loaded on demand |
+| POST | `/agent/plugins` or `/agent/routines` | one confirmed action with `bot`, `revision`, plugin `name` or routine `id`, and `enabled` or a routine `schedule` |
 | GET | `/agent?bot=<profile-id>` | display name, description, SOUL.md, installed skills with enabled/essential flags, and revision |
 | POST | `/agent` | save the edited `{bot, revision, name, description, soul, skills}`; conflicts return 409 |
 | GET | `/account-pool` | shared quota, alias, tracked 24h/7d tokens, status and active agent assignments |
@@ -258,7 +264,7 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | GET | `/agent-model` | Agent Model per profile: `status` (`active`, `outdated`, `disabled`, `missing`), `revision`, and `job`/`error` of a dashboard-started change |
 | POST | `/agent-model/enable` | `{bots:[profile ids]}` install, update or enable Agent Model in each inactive profile via the Hermes CLI, in the background |
 | GET | `/catalog[?provider=]` | providers (signed-in first) + `default_provider`, plus that provider's models newest first |
-| GET | `/check?provider=&model=[&base_url=]` | health of a single model, plus `fast` and `efforts`: Fast eligibility and thinking levels for this route |
+| GET | `/check?provider=&model=[&base_url=]` | health of a single model, plus `fast` and `efforts`; `options_only=1` skips the catalog and returns just the route and its options |
 
 ## Development
 

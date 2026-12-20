@@ -13,6 +13,8 @@ writes the rule-owned keys of every member profile. The separate agent editor is
 Routes
   GET    /agent                 ``?bot=``: editable profile, local skill toggles and revision
   POST   /agent                 save changed fields against that revision; never rename a profile id
+  GET/POST /agent/plugins       installed local plugins; confirm one selection change
+  GET/POST /agent/routines      scheduled jobs; pause, resume or change one schedule
   GET    /state                 rules, bots, model health (``?wait=1`` waits for provider catalogs)
   GET    /usage                 ``?bot=``: seven-day and all-time session token counts
   GET    /usage/all             same counts for every live bot, keyed by canonical name
@@ -77,6 +79,9 @@ def _read_version() -> str:
 PLUGIN_VERSION = _read_version()
 
 
+_MODULE_LOCK = threading.RLock()
+
+
 def _load_core(filename="agent_model_core.py"):
     # The dashboard imports this file by path, so its sibling is not on sys.path.
     path = Path(__file__).with_name(filename)
@@ -86,15 +91,20 @@ def _load_core(filename="agent_model_core.py"):
         stamp = 0
     # Keyed by mtime so a re-imported (updated) plugin_api never reuses a stale core.
     name = f"hermes_plugin_{path.stem}_{stamp}"
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"agent-model: {filename} is missing next to plugin_api.py")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    with _MODULE_LOCK:
+        if name in sys.modules:
+            return sys.modules[name]
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"agent-model: {filename} is missing next to plugin_api.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        return mod
 
 
 core = _load_core()
@@ -610,14 +620,32 @@ def _mutation_response(data: dict, applied: Optional[list] = None) -> dict:
 # Routes
 # --------------------------------------------------------------------------------------------
 
-def _agent_request(bot, body=None):
+def _agent_request(bot, body=None, section=None):
     from fastapi.responses import JSONResponse
     root = _hermes_root()
     # The same request-home AND secret-scope guard as shared account management.
     if account_pool.management_block(root):
         raise HTTPException(403, "Switch Hermes to the default profile to edit agents.")
     try:
-        result = agent_editor.request(root, bot, body)
+        if section is None:
+            result = agent_editor.request(root, bot, body)
+        else:
+            if section not in ('plugins', 'routines'):
+                raise HTTPException(404, 'Unknown agent settings.')
+            home = agent_editor._home(root, bot)
+            service = _load_core('agent_' + section + '.py')
+            if body is not None:
+                if not isinstance(body.get('revision'), str) or not body['revision']:
+                    raise HTTPException(400, 'Select an action from the current agent settings.')
+                try:
+                    result = service.update(home, bot, body)
+                except ValueError:
+                    raise HTTPException(400, 'Invalid or protected setting. Check your selection or schedule.') from None
+                except RuntimeError:
+                    raise HTTPException(409, 'Settings changed or Hermes could not apply the update. Reload to verify.') from None
+            else:
+                result = service.snapshot(home, bot)
+            result = {**result, 'bot': bot}
     except HTTPException:
         raise
     except (ImportError, SystemExit):
@@ -636,6 +664,16 @@ def get_agent(bot: str):
 @router.post("/agent")
 def save_agent(body: dict = Body(...)):
     return _agent_request(body.get("bot"), body)
+
+
+@router.get("/agent/{section}")
+def get_agent_section(section: str, bot: str):
+    return _agent_request(bot, section=section)
+
+
+@router.post("/agent/{section}")
+def update_agent_section(section: str, body: dict = Body(...)):
+    return _agent_request(body.get("bot"), body, section)
 
 
 @router.get("/state")
@@ -780,6 +818,46 @@ def _profile_turns(home, now):
     return chains, routes
 
 
+def _live_pin(home, name, session_id, route):
+    """Explain a live Kanban pin only with evidence for this specific admission."""
+    if not _state_row(home, "SELECT 1 FROM sessions WHERE id=? AND source='kanban'", session_id):
+        return None
+    root = _hermes_root() / 'kanban'
+    boards = root / 'boards'
+    try:
+        if _linked(root) or _linked(boards):
+            return None
+        candidates = [('default', root)]
+        if boards.is_dir():
+            candidates.extend((p.name, p) for p in boards.iterdir())
+    except OSError:
+        return None
+    for slug, folder in candidates[:64]:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', slug) or _linked(folder):
+            continue
+        path = folder / 'kanban.db'
+        try:
+            if not path.is_file() or any(_linked(folder / ('kanban.db' + x)) for x in ('', '-wal', '-shm', '-journal')):
+                continue
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=0.03)) as conn:
+                conn.execute('PRAGMA query_only=ON')
+                rows = conn.execute("""SELECT t.id, t.current_run_id, e.payload
+                    FROM tasks t JOIN task_events e ON e.run_id=t.current_run_id AND e.task_id=t.id
+                    WHERE t.assignee=? AND t.status='running' AND t.model_override=?
+                      AND (COALESCE(t.provider_override,'')='' OR t.provider_override=?)
+                      AND e.kind='owner_admitted' AND length(e.payload) < 8192 LIMIT 64""",
+                    (name, route['model'], route['provider'])).fetchall()
+            for task, run, raw in rows:
+                data = json.loads(raw)
+                if (isinstance(data, dict) and data.get('session_id') == session_id
+                        and Path(data['db']) == home / 'state.db' and isinstance(run, int)
+                        and re.fullmatch(r't_[a-zA-Z0-9_-]{1,64}', task)):
+                    return {'task': task, 'run': run, 'board': slug}
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            continue  # Never lose the actual measured route over missing attribution.
+    return None
+
+
 def _activity_snapshot(homes=None, claude=None):
     if homes is None:
         homes, _ = _profile_homes()
@@ -791,8 +869,11 @@ def _activity_snapshot(homes=None, claude=None):
     for name in running:
         chains, routes = _profile_turns(homes[name], now)
         if routes:
-            first = next(iter(routes.values()))
+            session_id, first = next(iter(routes.items()))
             current[name] = {'provider': first['provider'], 'model': first['model']}
+            pin = _live_pin(homes[name], name, session_id, first)
+            if pin:
+                current[name]['pin'] = pin
         turns.extend((name, sessions, routes.get(root, {})) for root, sessions in chains.items())
     result = {'running': running, 'current': current}
     if turns:
@@ -889,7 +970,7 @@ def get_account_pool():
     live = _activity_snapshot(homes, claude).get('assignments', [])
     try:
         api = _pool_backend()
-        block = account_pool.management_block(root) if api is not None else None
+        block = account_pool.management_block(root)
         if api is not None and block is None and account_pool.supports_signin(api):
             try:
                 account_pool.reconcile_signins(api, root, _pool_files()[1])
@@ -910,6 +991,7 @@ def get_account_pool():
 
 _PARK_ERRORS = {
     'missing': (404, 'Account no longer exists.'),
+    'restricted': (409, 'Only independent, unparked logins can be removed without Account Pool.'),
     'last': (409, 'This is the only usable account for its provider. Add or unpark another account first.'),
     'not-parked': (409, 'This account is not parked. Refresh and try again.'),
 }
@@ -922,9 +1004,16 @@ def delete_account(body: dict = Body(...)):
             or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
             or body.get('confirm') is not True):
         raise HTTPException(400, 'Choose an account and confirm removal.')
-    api = _pool_backend(required=True)
+    root = _hermes_root()
+    block = account_pool.management_block(root)
+    if block:
+        raise HTTPException(409, block)
+    api = _pool_backend()
     try:
-        error = account_pool.delete_account(api, provider, entry_id, _pool_files()[0])
+        if api is None:
+            error = account_pool.delete_independent_login(root, provider, entry_id)
+        else:
+            error = account_pool.delete_account(api, provider, entry_id, _pool_files()[0])
     except (Exception, SystemExit):
         raise HTTPException(409, 'Could not verify account removal. Refresh the pool before retrying.') from None
     if error:
@@ -1256,12 +1345,15 @@ def catalog(provider: str = Query("", description="Also list this provider's mod
 
 
 @router.get("/check")
-def check(provider: str = Query(""), model: str = Query(""), base_url: str = Query("")):
+def check(provider: str = Query(""), model: str = Query(""), base_url: str = Query(""), options_only: bool = False):
     try:
         route = core.clean_route({"provider": provider, "model": model, "base_url": base_url},
                                  "route", required=True)
     except ValueError as exc:
         _bad_request(exc)
+    # Local capability checks must not block on remote, account-specific catalogs.
+    if options_only:
+        return {"route": route, "efforts": _route_efforts(route), "fast": _fast_supported(route)}
     _providers()
     fut = _catalog_future(route["provider"])
     if fut is not None:

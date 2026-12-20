@@ -98,6 +98,21 @@ class AgentEditorTests(unittest.TestCase):
         self.assertEqual((self.root / "SOUL.md").read_text(encoding="utf-8"), "new")
         self.assertEqual(self.load()["name"], "Bot")
 
+    def test_agent_sections_validate_home_scope_and_target_before_any_mutation(self):
+        for section in ('plugins', 'routines'):
+            path = '/agent/' + section
+            self.assertEqual(self.client.get(path, params={'bot': '../writer'}).status_code, 404)
+            with patch.object(self.api.account_pool, 'management_block', return_value='blocked'):
+                self.assertEqual(self.client.post(path, json={'bot': 'writer'}).status_code, 403)
+                self.assertEqual(self.client.get(path, params={'bot': 'writer'}).status_code, 403)
+            res = self.client.get(path, params={'bot': 'writer'})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.headers['cache-control'], 'no-store')
+            self.assertEqual(res.json()['bot'], 'writer')
+            self.assertIsInstance(res.json()[section], list)
+            self.assertTrue(res.json()['revision'])
+            self.assertIn(self.client.post(path, json={'bot': 'writer', 'path': 'bogus'}).status_code, (400, 409))
+
     def test_scope_rejects_other_homes_and_other_secret_stamps(self):
         import hermes_constants as hc
         from agent.secret_scope import set_secret_scope, reset_secret_scope

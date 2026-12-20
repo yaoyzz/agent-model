@@ -37,6 +37,17 @@ def _write(path: Path, text: str) -> None:
 
 @unittest.skipUnless(HAVE_HERMES, "Hermes (hermes_cli) and fastapi.testclient are not importable")
 class ApiTests(unittest.TestCase):
+    def test_failed_section_import_never_caches_a_partial_module(self):
+        module = self.home / "failed_section.py"
+        _write(module, 'raise ImportError("fixture")\n')
+        name = f"hermes_plugin_failed_section_{module.stat().st_mtime_ns}"
+        self.addCleanup(sys.modules.pop, name, None)
+        with patch.object(self.api, "__file__", str(self.home / "plugin_api.py")):
+            for _ in range(2):
+                with self.assertRaises(ImportError):
+                    self.api._load_core(module.name)
+                self.assertNotIn(name, sys.modules)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="agent-model-test-")
         self.home = Path(self.tmp) / ".hermes"
@@ -114,6 +125,16 @@ class ApiTests(unittest.TestCase):
         check()
         with patch.dict(sys.modules, {'hermes_cli.profiles': None}):
             check()
+
+    def test_codex_options_do_not_wait_for_account_catalog(self):
+        with patch.object(self.api, '_catalog_future', side_effect=AssertionError('catalog is slow')):
+            for provider in ('openai-codex', 'openai'):
+                for model in ('gpt-6.3-astra', 'gpt-6.2-sol'):
+                    res = self.client.get(self.url('/check'), params=dict(provider=provider, model=model, options_only=1))
+                    self.assertEqual(res.status_code, 200)
+                    self.assertTrue(res.json()['fast'])
+                    self.assertIn('high', res.json()['efforts'])
+                    self.assertNotIn('health', res.json())
 
     def test_model_options_respect_route_and_endpoint(self):
         from types import SimpleNamespace
@@ -296,6 +317,35 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(self.client.get(self.url("/usage"), params={"bot": name}).status_code, 404)
         self.assertEqual(db.read_bytes(), snapshot)
         self.assertEqual(set(self.home.rglob("*")), before)
+
+    def test_activity_distinguishes_an_exact_task_pin_from_a_matching_fallback(self):
+        home = self.home / 'profiles' / 'alpha'
+        with closing(sqlite3.connect(home / 'state.db')) as conn:
+            conn.executescript("""
+                CREATE TABLE session_turn_leases(conversation_id TEXT, expires_at REAL);
+                INSERT INTO session_turn_leases VALUES ('active', 4000000000);
+                CREATE TABLE sessions(id TEXT, parent_session_id TEXT, end_reason TEXT, billing_provider TEXT,
+                    model TEXT, last_activity_at REAL, started_at REAL, source TEXT);
+                INSERT INTO sessions VALUES ('active', NULL, NULL, 'anthropic', 'claude-opus-5-5', 100, 90, 'kanban');
+            """)
+        folder = self.home / 'kanban' / 'boards' / 'test-board'
+        folder.mkdir(parents=True)
+        with closing(sqlite3.connect(folder / 'kanban.db')) as board:
+            board.executescript("""
+                CREATE TABLE tasks(id TEXT, assignee TEXT, current_run_id INT, status TEXT, model_override TEXT, provider_override TEXT);
+                CREATE TABLE task_events(id INTEGER PRIMARY KEY, task_id TEXT, run_id INT, kind TEXT, payload TEXT);
+                INSERT INTO tasks VALUES ('t_12345678', 'alpha', 5, 'running', 'claude-opus-5-5', 'anthropic');
+                INSERT INTO task_events VALUES (1, 't_12345678', 4, 'owner_admitted', '{"session_id":"active"}');
+            """)
+            current = lambda: self.client.get(self.url('/activity')).json()['current']['alpha']
+            self.assertNotIn('pin', current(), 'previous run is not this admission')
+            board.execute('INSERT INTO task_events VALUES (?, ?, ?, ?, ?)', (2, 't_12345678', 5, 'owner_admitted',
+                          json.dumps({'session_id': 'active', 'db': str(home / 'state.db'), 'other': 'PRIVATE'})))
+            board.commit()
+            self.assertEqual(current()['pin'], {'board': 'test-board', 'task': 't_12345678', 'run': 5})
+            board.execute('UPDATE tasks SET model_override=NULL, provider_override=NULL')
+            board.commit()
+            self.assertNotIn('pin', current())
 
     def test_activity_only_unexpired_turns_without_full_profile_or_catalog_poll(self):
         from hermes_cli import profiles

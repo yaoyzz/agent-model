@@ -859,6 +859,8 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 rows.append({'id': entry.id, 'provider': provider, 'label': label[:128], '_priority': entry.priority,
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
                              'read_only': borrowed,
+                             'can_delete': not borrowed and block is None and (
+                                 api is not None or _independent_login(entry, parked)),
                              'in_rotation': status in ('Available', 'Active'),
                              'status': status, 'reason': reason, 'health_detail': reason,
                              'weekly': weekly, 'session': session,
@@ -933,6 +935,55 @@ def _codex_aliases(entry, entries):
             and getattr(e, field) == grant}
 
 
+def _independent_login(entry, parked):
+    # OAuth browser adds are separate logins, not aliases of the shared device_code
+    # grant. Never use this path for a seeder, external credential or companion hold.
+    return (entry.source in ('manual', 'manual:loopback_pkce') and
+            (entry.provider, entry.id) not in parked and entry.last_error_reason != 'parked')
+
+
+def _backup_for_delete(entry, now, parked):
+    # A failed login can still have a nonempty token and a saved 'ok' status.
+    # Never rely on such a row to justify deleting a working alternative.
+    if not _usable(entry, now, parked):
+        return False
+    snap, request = _usage_snapshot(entry, [])
+    failure = _usage_failure(request, snap)
+    status, _ = _account_health(entry, False, None, now, False, False, [], failure)
+    return status not in ('Sign-in required', 'Suspended', 'Rate-Limited', 'Error')
+
+
+def delete_independent_login(root, provider, entry_id):
+    """Remove one persisted manual entry when the optional companion isn't loaded."""
+    from agent.credential_pool import PooledCredential
+    from hermes_cli.auth import _auth_store_lock, read_credential_pool, write_credential_pool
+
+    if management_block(root):
+        return 'restricted'
+    with _auth_store_lock():
+        raw = read_credential_pool(provider)
+        ids = [r['id'] for r in raw]
+        if entry_id not in ids:
+            return 'missing'
+        if len(set(ids)) != len(ids):
+            return 'conflict'
+        meta = _json(root / 'account-pool-parking.json', 1 << 20)
+        parked = {(p.get('_provider'), p.get('id')) for p in meta.get('parked', [])}
+        entries = [PooledCredential.from_dict(provider, r) for r in raw]
+        target = entries[ids.index(entry_id)]
+        if not _independent_login(target, parked):
+            return 'restricted'
+        now = time.time()
+        if _usable(target, now, parked) and not any(
+                e.id != entry_id and _backup_for_delete(e, now, parked) for e in entries):
+            return 'last'
+        keep = [r for r in raw if r['id'] != entry_id]
+        write_credential_pool(provider, keep, removed_ids=[entry_id])
+        if [r['id'] for r in read_credential_pool(provider)] != [r['id'] for r in keep]:
+            return 'conflict'
+    return None
+
+
 def delete_account(api, provider, entry_id, held_path):
     """Remove the confirmed shared login, including its exact singleton mirror. Never treat a stale ID as a label/index,
     or erase credentials in another application or the user's environment."""
@@ -956,7 +1007,7 @@ def delete_account(api, provider, entry_id, held_path):
             targets = aliases | {entry_id}
             now = time.time()
             if any(e.id in targets and _usable(e, now, listed) for e in entries) and not any(
-                    e.id not in targets and _usable(e, now, listed) for e in entries):
+                    e.id not in targets and _backup_for_delete(e, now, listed) for e in entries):
                 return 'last'
             # Suppress only an actual seed source, never every manual login.
             if aliases:

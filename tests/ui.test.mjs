@@ -116,6 +116,7 @@ function makeBackend() {
     }
     if (path.startsWith('/check')) {
       const q = new URLSearchParams(path.split('?')[1])
+      if (backend.check) return backend.check(q)
       const efforts = q.get('provider') === 'anthropic' ? ['none', 'low', 'medium', 'high', 'max'] : ['none', 'low', 'medium', 'high']
       return { health: q.get('model') === 'gpt-5.4' ? RETIRED : { status: 'ok', issues: [], checked: ['catalog'] },
         fast: q.get('model') === OPUS.model, efforts: q.get('model') === OLD.model ? [] : efforts }
@@ -125,7 +126,7 @@ function makeBackend() {
       rules = body.order.map(id => byId.get(id)).filter(Boolean).concat(rules.filter(r => !body.order.includes(r.id)))
       return { state: state(), applied: [] }
     }
-    if (path.startsWith('/agent?') || path === '/agent') return backend.agent(path, body)
+    if (path.startsWith('/agent/') || path.startsWith('/agent?') || path === '/agent') return backend.agent(path, body)
     if (path === '/agent-model') return { bots: backend.agentModel() }
     if (path === '/agent-model/enable') return backend.enableAgentModel(body)
     throw new Error('404: {"detail":"no route ' + path + '"}')
@@ -354,7 +355,7 @@ async function exercise(Page, backend) {
   assert.ok(modal, 'editor open')
   const mode = modal.querySelector('[aria-label="Context compaction"]')
   assert.ok(mode)
-  assert.equal(modal.querySelectorAll('[aria-label="Fast mode"], [aria-label="Thinking level"]').length, 0, 'blank route offers no optional modes')
+  assert.equal(modal.querySelectorAll('[aria-label="Fast mode"], [aria-label="Effort"]').length, 0, 'blank route offers no optional modes')
   assert.equal(await menuValue(mode), 'default')
   await choose(mode, 'provider')
   const inputs = modal.querySelectorAll('input.bm-input')
@@ -449,7 +450,7 @@ async function exercise(Page, backend) {
   await act(async () => { modal.querySelector('[aria-label="Move default model down"]').click() })
   assert.deepEqual(models(), [primaryModel, 'claude-opus-5-5', 'gpt-6.2-sol'])
 
-  // Thinking level per model: offered levels come from /check for that route.
+  // Effort per model: offered levels come from /check for that route.
   const effortSelect = i => fbBlocks()[i].querySelector('button.bm-effort-select')
   await waitFor(() => effortSelect(0), 'checked thinking options')
   assert.equal(effortSelect(0).textContent, 'Default\u25BE', 'Default keeps the bot\u2019s own setting')
@@ -479,7 +480,7 @@ async function exercise(Page, backend) {
   const speed = modal.querySelector('[aria-label="Fast mode"]')
   assert.ok(speed, 'a compatible fallback offers Fast')
   assert.equal(await menuValue(speed), 'default')
-  assert.equal(routeBlock(0).querySelector('[aria-label="Thinking level"]'), null, 'no thinking on unsupported routes')
+  assert.equal(routeBlock(0).querySelector('[aria-label="Effort"]'), null, 'no thinking on unsupported routes')
   assert.equal(modal.querySelectorAll('.bm-fast-supported').length, 1)
   assert.ok(fbBlocks()[0].querySelector('.bm-fast-supported'))
   await choose(speed, 'fast')
@@ -605,6 +606,89 @@ test('rule rename sends no stale routes and changing Opus to Sonnet needs confir
   assert.equal(patches()[1].body.expected_updated_at, 123)
 })
 
+test('agent settings button works on assigned and unassigned cards without double-click chat', async t => {
+  const backend = makeBackend()
+  backend.agent = path => ({ bot: new URLSearchParams(path.split('?')[1]).get('bot'), revision: 'a', name: 'Test', description: '', soul: '', skills: [] })
+  const page = await mount(t, backend)
+  for (const [name, bot] of [['Alpha Bot', 'alpha'], ['default', 'default']]) {
+    const gear = chip(page, name).querySelector('button[aria-label="Settings for ' + name + '"]')
+    assert.ok(gear && !gear.disabled && gear.querySelector('svg'))
+    assert.ok(parseInt(window.getComputedStyle(gear).width) <= 20)
+    assert.ok(Number(gear.querySelector('svg').getAttribute('width')) <= 14)
+    await act(async () => { gear.click(); fire(gear, 'dblclick') })
+    assert.match(page.querySelector('.bm-modal').textContent, /Configure agent.*Profile.*SOUL.md.*Skills/s)
+    assert.equal(backend.calls.filter(c => c.path === '/agent?bot=' + bot).length, 1)
+    await act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Cancel').click())
+  }
+  assert.ok(!backend.calls.some(c => c.path.startsWith('/latest-chat') || c.path === '/assign'))
+})
+
+test('Codex Fast and Effort can be set on each eligible route before catalog checks finish', async t => {
+  const backend = makeBackend()
+  backend.snapshot = s => ({ ...s, rules: [{ ...s.rules[0], primary: SOL, fallbacks: [{ provider: 'openai', model: 'gpt-6.3-astra' }] }] })
+  backend.check = q => q.get('options_only') === '1' ? { fast: true, efforts: ['low', 'high', 'max'] } : new Promise(() => {})
+  const page = await mount(t, backend)
+  await act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
+  await waitFor(() => page.querySelectorAll('.bm-route .bm-speed-select').length === 2, 'both speed controls')
+  const routes = [...page.querySelectorAll('.bm-route')]
+  for (const route of routes) {
+    assert.match(route.textContent, /Effort.*Fast mode/)
+    assert.equal(route.querySelectorAll('.bm-field-row .bm-field').length, 4)
+    assert.ok(route.closest('.bm-modal--rule'))
+  }
+  await choose(routes[0].querySelector('[aria-label="Effort"]'), 'max')
+  await choose(routes[1].querySelector('.bm-speed-select'), 'fast')
+  assert.equal(await menuValue(routes[0].querySelector('.bm-speed-select')), 'fast')
+  assert.equal(await menuValue(routes[1].querySelector('[aria-label="Effort"]')), '')
+  await act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Save rule').click())
+  const saved = backend.calls.find(c => c.method === 'PATCH').body
+  assert.equal(saved.service_tier, 'fast')
+  assert.deepEqual(saved.primary, { ...SOL, reasoning_effort: 'max' })
+  assert.ok(!saved.fallbacks)
+})
+
+test('agent plugin and routine actions require explicit confirmation and do not save unrelated fields', async t => {
+  const backend = makeBackend()
+  let plugins = [{ name: 'reader', enabled: false, version: '1' }, { name: 'agent-model', enabled: true, locked: true }]
+  let routines = [{ id: 'j1', name: 'Brief', schedule: 'every 2h', enabled: true, state: 'scheduled' }]
+  backend.agent = (path, body) => {
+    if (path === '/agent?bot=alpha') return { bot: 'alpha', name: 'Alpha', revision: 'orig', description: '', soul: '', skills: [] }
+    const kind = path.split('?')[0].split('/').pop()
+    if (body) {
+      if (kind === 'plugins') plugins = [{ ...plugins[0], enabled: body.enabled }, plugins[1]]
+      else routines = [{ ...routines[0], ...body }]
+    }
+    return { bot: 'alpha', revision: 'r1', [kind]: kind === 'plugins' ? plugins : routines }
+  }
+  const page = await mount(t, backend)
+  const clicked = label => act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === label).click())
+  const posts = () => backend.calls.filter(c => c.method === 'POST').map(c => [c.path, c.body])
+  await act(async () => chip(page, 'Alpha Bot').querySelector('.bm-agent-settings').click())
+  await clicked('Plugins')
+  assert.equal(page.querySelector('[aria-label="Disable agent-model"]').disabled, true)
+  await clicked('Enable')
+  assert.match(page.querySelector('.bm-section-confirm').textContent, /sync dependencies/)
+  assert.deepEqual(posts(), [])
+  await clicked('Confirm')
+  assert.ok(page.querySelector('[aria-label="Disable reader"]'))
+  await clicked('Routines')
+  await clicked('Pause')
+  await clicked('Confirm')
+  await clicked('Edit schedule')
+  await act(async () => setValue(page.querySelector('[aria-label="Schedule for Brief"]'), 'every 3h'))
+  await clicked('Confirm')
+  assert.deepEqual(posts(), [
+    ['/agent/plugins', { bot: 'alpha', revision: 'r1', name: 'reader', enabled: true }],
+    ['/agent/routines', { bot: 'alpha', revision: 'r1', id: 'j1', enabled: false }],
+    ['/agent/routines', { bot: 'alpha', revision: 'r1', id: 'j1', schedule: 'every 3h' }]
+  ])
+  await clicked('Profile')
+  await act(async () => setValue(page.querySelector('[aria-label="Display name"]'), 'Unsaved'))
+  await clicked('Plugins')
+  assert.match(page.querySelector('.bm-modal').textContent, /Save.*before/)
+  assert.equal(page.querySelector('[aria-label="Disable reader"]').disabled, true)
+})
+
 test('right click edits the selected agent without moving it or opening chat', async t => {
   const backend = makeBackend()
   let profile = { bot: 'alpha', revision: 'r7', name: 'Alpha Bot', description: 'Research', soul: 'Original',
@@ -638,7 +722,7 @@ test('right click edits the selected agent without moving it or opening chat', a
   assert.equal(backend.calls.filter(c => c.method !== 'GET' || c.path.startsWith('/latest-chat')).length, 1)
 })
 
-test('Fast shortcut on a compatible model opens the shared tier selector, not a model replacement', async t => {
+test('Fast selector on a compatible model sets the shared tier without replacing the model', async t => {
   const backend = makeBackend()
   const page = await mount(t, backend)
   await act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
@@ -649,7 +733,7 @@ test('Fast shortcut on a compatible model opens the shared tier selector, not a 
   assert.equal(speed.getAttribute('aria-expanded'), 'true')
   await closeMenu(speed)
   await choose(speed, 'fast')
-  assert.match(route.querySelector('.bm-fast-supported').textContent, /Fast: On/)
+  assert.equal(route.querySelector('.bm-fast-supported').textContent, 'Fast\u25BE')
   assert.equal(route.querySelector('[aria-label="Model"]').value, OPUS.model)
   assert.ok(!page.querySelector('.bm-fb .bm-fast-supported'))
   assert.equal(backend.calls.filter(c => c.method !== 'GET').length, 0)
@@ -1022,6 +1106,29 @@ test('quota bars distinguish low, empty and unreported balances', async t => {
   assert.equal(page.querySelector('.bm-provider-mark[aria-label="private"]').textContent, 'PR')
 })
 
+test('manual Codex delete works independently of Park, including retry after a failed confirmation', async t => {
+  const backend = makeBackend()
+  const row = { provider: 'openai-codex', id: 'old', label: 'Closed', status: 'Sign-in required', can_delete: true }
+  let attempts = 0
+  backend.accounts = () => ({ management: false, accounts: attempts === 2 ? [] : [row] })
+  backend.remove = body => {
+    assert.deepEqual(body, { provider: row.provider, id: row.id, confirm: true })
+    if (++attempts === 1) throw new Error('Account changed. Refresh the pool.')
+    return { ok: true }
+  }
+  const page = await mount(t, backend)
+  const remove = page.querySelector('[aria-label="Delete Closed"]')
+  assert.equal(remove.disabled, false)
+  await act(async () => remove.click())
+  assert.equal(attempts, 0)
+  const confirm = () => act(async () => page.querySelector('.bm-modal .bm-btn--danger').click())
+  await confirm()
+  assert.match(page.querySelector('.bm-modal [role="alert"]').textContent, /Account changed/)
+  await confirm()
+  assert.equal(attempts, 2)
+  assert.ok(!page.querySelector('[aria-label="Delete Closed"]'))
+})
+
 test('deleting only the confirmed account refreshes the list', async t => {
   const backend = makeBackend()
   const row = { provider: 'anthropic', id: 'a1', label: 'Personal', status: 'Available', bots: [] }
@@ -1326,6 +1433,24 @@ test('agents rank running first, then by 7-day usage, ties and unknown counts la
   // An idle bot shows its configured default; without a reported current model a running one does too.
   assert.match(chip(page, 'delta').querySelector('.bm-chip-sub').textContent, /gpt-6\.2-sol/)
   assert.ok(!chip(page, 'gamma').querySelector('.bm-chip-sub--live'))
+})
+
+test('task pin explains the live model and shows how to restore the rule without changing it', async t => {
+  const backend = makeBackend()
+  const pin = { board: 'test-board', task: 't_12345678', run: 5 }
+  backend.activity = () => ({ running: ['alpha'], current: { alpha: { ...SOL, pin } } })
+  const tick = captureActivity(t)
+  const page = await mount(t, backend)
+  const agent = chip(page, 'Alpha Bot')
+  await waitFor(() => agent.querySelector('.bm-chip-sub--live'), 'live model')
+  assert.match(agent.textContent, /Task override/)
+  await act(async () => agent.querySelector('.bm-task-pin').click())
+  assert.match(page.querySelector('.bm-modal').textContent, /t_12345678.*gpt-6.2-sol.*claude-opus-5-5/s)
+  assert.match(page.querySelector('.bm-modal').textContent, /hermes kanban --board test-board set-model t_12345678 none/)
+  backend.activity = () => ({ running: ['alpha'], current: { alpha: SOL } })
+  await tick()
+  assert.ok(!page.querySelector('.bm-task-pin') && !page.querySelector('.bm-modal'))
+  assert.ok(!backend.calls.some(c => c.method !== 'GET'))
 })
 
 test('a running bot on a different model drops the rule model\u2019s warning and keeps it in the tooltip', async t => {

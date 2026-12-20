@@ -80,11 +80,26 @@
       session: { remaining: i ? 12 : 50, reset_at: Date.now() / 1000 + 8300 },
       bots: i ? [] : [{ name: 'planner', model: SOL.model }]
     }))
+    const settings = new Map()
     const profiles = new Map()
     const api = async (path, opts = {}) => {
       await new Promise(r => setTimeout(r, 120))
       const body = opts.body ? JSON.parse(opts.body) : undefined
       if (path.startsWith('/state')) return state()
+      if (path.startsWith('/agent/')) {
+        const bot = body?.bot || new URLSearchParams(path.split('?')[1]).get('bot')
+        const state = settings.get(bot) || { bot, revision: 'preview',
+          plugins: [{ name: 'agent-model', version: '0.12.0', enabled: true, locked: true }, { name: 'notes', version: '1.1', enabled: false }],
+          routines: [{ id: 'brief', name: 'Morning brief', enabled: true, state: 'scheduled', schedule: '0 9 * * *' }] }
+        if (body?.name) state.plugins.find(p => p.name === body.name).enabled = body.enabled
+        if (body?.id) {
+          const job = state.routines.find(r => r.id === body.id)
+          if (body.schedule) job.schedule = body.schedule
+          else Object.assign(job, { enabled: body.enabled, state: body.enabled ? 'scheduled' : 'paused' })
+        }
+        settings.set(bot, state)
+        return state
+      }
       if (path.startsWith('/agent?')) {
         const bot = new URLSearchParams(path.split('?')[1]).get('bot')
         return profiles.get(bot) || { bot, revision: 'preview', name: bot, description: 'Preview agent',
@@ -103,7 +118,7 @@
       if (path === '/account-pool/park') accounts = accounts.map(a => a.id === body.id
         ? { ...a, status: body.parked ? 'Parked' : 'Available' } : a)
       if (path.startsWith('/account-pool/')) return { ok: true }
-      if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: SOL, 'blocker-resolver': OPUS },
+      if (path === '/activity') return { running: ['blocker-resolver', 'planner'], current: { planner: { ...SOL, pin: { board: 'preview', task: 't_12345678', run: 1 } }, 'blocker-resolver': OPUS },
         assignments: [{ name: 'planner', ...SOL, id: 'preview0' },
           { name: 'blocker-resolver', ...OPUS, id: 'preview1', inferred: true }] }
       if (path === '/reorder') {

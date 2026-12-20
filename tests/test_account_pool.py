@@ -75,6 +75,59 @@ class PoolApiTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
+    def test_native_delete_manual_codex_without_companion(self):
+        # No companion installed: only independent, persisted credentials can be removed.
+        provider = 'openai-codex'
+        url = '/account-pool/delete'
+        row = dict(provider=provider, id='gone', confirm=True)
+        auth.write_credential_pool(provider, [dict(id=key, source='manual:loopback_pkce',
+            auth_type='oauth', access_token='fixture-' + key, label='duplicate',
+            last_status='dead' if key == 'gone' else 'ok') for key in ('gone', 'good')])
+        before = auth.read_credential_pool(provider)
+        with patch.object(self.api.account_pool, '_refresh_inventory'):
+            view = self.client.get('/account-pool').json()
+        self.assertFalse(view['management'])
+        self.assertTrue(next(a['can_delete'] for a in view['accounts'] if a['id'] == 'gone'))
+        self.assertEqual(self.client.post(url, json=dict(row, confirm=False)).status_code, 400)
+        self.assertEqual(self.client.post(url, json=dict(row, id='1')).status_code, 404)
+        self.assertEqual(self.client.post(url, json=dict(row, id='good')).status_code, 409)
+        with patch.object(self.api.account_pool, 'management_block', return_value='Switch to default profile.'):
+            self.assertEqual(self.client.post(url, json=row).status_code, 409)
+            with patch.object(self.api.account_pool, '_refresh_inventory'):
+                self.assertFalse(self.client.get('/account-pool').json()['accounts'][0]['can_delete'])
+        self.assertEqual(auth.read_credential_pool(provider), before)
+        self.assertEqual(self.client.post(url, json=row).status_code, 200)
+        self.assertEqual(auth.read_credential_pool(provider), [before[1]])
+        self.assertEqual(self.client.post(url, json=row).status_code, 404)
+
+    def test_native_delete_sign_in_failure_is_not_a_backup_for_the_last_healthy_login(self):
+        provider = 'openai-codex'
+        auth.write_credential_pool(provider, [dict(id=key, source='manual:loopback_pkce', auth_type='oauth',
+            access_token='fixture-' + key, last_status='ok') for key in ('expired', 'good')])
+        pool = self.api.account_pool
+        def remove(key):
+            return self.client.post('/account-pool/delete', json=dict(provider=provider, id=key, confirm=True))
+        def fault(request, snapshot):
+            return pool._SIGN_IN if request['api_key'] == 'fixture-expired' else None
+        with patch.object(pool, '_usage_failure', side_effect=fault):
+            self.assertEqual(remove('good').status_code, 409)
+            self.assertEqual(remove('expired').status_code, 200)
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['good'])
+
+    def test_native_delete_never_removes_external_or_parked_credentials(self):
+        provider = 'openai-codex'
+        rows = [dict(id='external', source='env:UNUSED_TEST', auth_type='api_key', access_token='fixture-external'),
+                dict(id='held', source='manual:loopback_pkce', auth_type='oauth', access_token='fixture-held'),
+                dict(id='ready', source='manual:loopback_pkce', auth_type='oauth', access_token='fixture-ready')]
+        auth.write_credential_pool(provider, rows)
+        self.home.joinpath('account-pool-parking.json').write_text(
+            '{"parked":[{"_provider":"openai-codex","id":"held"}]}', encoding='utf-8')
+        before = auth.read_credential_pool(provider)
+        for key in ('external', 'held'):
+            res = self.client.post('/account-pool/delete', json=dict(provider=provider, id=key, confirm=True))
+            self.assertEqual(res.status_code, 409)
+        self.assertEqual(auth.read_credential_pool(provider), before)
+
     def test_latest_chat_uses_recency_not_background_work(self):
         with closing(sqlite3.connect(self.home / 'state.db')) as db:
             db.execute('CREATE TABLE sessions(id, source, title, hidden, archived, message_count, started_at, last_activity_at)')

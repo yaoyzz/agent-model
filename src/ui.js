@@ -34,7 +34,7 @@ function createAgentModelApp(env) {
   const modelCache = new Map()
   let providerCache = null
 
-  // Thinking levels a rule may pin per model (Hermes' reasoning efforts; "none" turns it off).
+  // Efforts a rule may pin per model (Hermes' reasoning efforts; "none" turns it off).
   const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
   const EFFORT_LABEL = { none: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', ultra: 'Ultra' }
 
@@ -176,7 +176,7 @@ function createAgentModelApp(env) {
   }
 
   function effortText(level) {
-    return 'Thinking: ' + (EFFORT_LABEL[level] || level)
+    return 'Effort: ' + (EFFORT_LABEL[level] || level)
   }
 
   function routeText(r) {
@@ -262,7 +262,7 @@ function createAgentModelApp(env) {
     return h('div', {
       className: 'bm-overlay',
       onMouseDown: e => { if (e.target === e.currentTarget) props.onClose() }
-    }, h('div', { className: cx('bm-modal', props.wide && 'bm-modal--wide'), role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
+    }, h('div', { className: cx('bm-modal', props.wide && 'bm-modal--wide', props.ruleEditor && 'bm-modal--rule'), role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title },
       h('div', { className: 'bm-modal-head' }, h('h2', null, props.title)),
       h('div', { className: 'bm-modal-body' }, props.children),
       h('div', { className: 'bm-modal-foot' }, props.footer)))
@@ -525,12 +525,22 @@ function createAgentModelApp(env) {
         h('span', { className: 'bm-ellipsis' },
           live ? h('span', { className: 'bm-sr' }, 'Running now on ') : null,
           provider && h('span', { className: 'bm-chip-provider' }, provider), model),
-        h(WarningSign, { health: shownHealth, compact: true }))),
+        h(WarningSign, { health: shownHealth, compact: true })),
+      live?.pin ? h('button', { type: 'button', className: 'bm-task-pin',
+        title: 'This task has its own model. View the override and how to restore the rule.',
+        onClick: () => props.onPin({ name: bot.name, ...live.pin }) }, 'Task override · ' + live.pin.task) : null),
     drift ? h('span', {
       className: 'bm-drift',
       title: 'Out of sync: this bot\u2019s config no longer matches the rule (changed elsewhere). Use \u201CApply\u201D on the rule to re-sync.'
     }, '\u21BB') : null,
     bot.config_error ? h('span', { className: 'bm-warn bm-warn--error bm-warn--compact', title: 'Config unreadable: ' + bot.config_error }, '!') : null,
+    h('button', {
+      type: 'button', className: 'bm-agent-settings', title: 'Agent settings', 'aria-label': 'Settings for ' + botLabel(bot),
+      disabled: props.busy, draggable: false, onMouseDown: e => e.stopPropagation(),
+      onClick: e => { e.stopPropagation(); props.onConfigure(bot) }
+    }, h('svg', { width: 13, height: 13, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinejoin: 'round', 'aria-hidden': true },
+      h('path', { d: 'M10 2h4l.6 2.6 2 .9 2.4-1.3 2.8 2.9-1.3 2.3.9 2 2.1.6v3l-2.4.7-.9 1.8 1 2-2.7 2.7-2.1-1-1.8.8-.6 2h-4l-.6-2-1.8-.8-2.1 1-2.7-2.7 1-2-.9-1.8L.5 15v-3l2.1-.6.9-2-1.3-2.3L5 4.2l2.4 1.3 2-.9Z', transform: 'translate(1 0) scale(.91)' }),
+      h('circle', { cx: 12, cy: 12, r: 3.4 }))),
     props.showUsage ? h(TokenUsage, { bot, usage: props.usage }) : null,
     h(Select, {
       className: 'bm-move-wrap',
@@ -901,9 +911,18 @@ function createAgentModelApp(env) {
       const t = setTimeout(() => {
         const q = '?provider=' + encodeURIComponent(route.provider) + '&model=' + encodeURIComponent(route.model) +
           (route.base_url ? '&base_url=' + encodeURIComponent(route.base_url) : '')
-        request('/check' + q)
-          .then(res => { if (alive) setResult({ state: 'done', health: res.health, fast: res.fast === true, efforts: Array.isArray(res.efforts) ? res.efforts : null }) })
-          .catch(err => { if (alive) setResult({ state: 'failed', health: null, error: errorText(err) }) })
+        const options = res => ({ fast: res.fast === true, efforts: Array.isArray(res.efforts) ? res.efforts : [] })
+        request('/check' + q + '&options_only=1').catch(() => null).then(res => {
+          if (!alive) return
+          // Older hosts ignore options_only and already include health in this response.
+          if (res?.health) return res
+          if (res) setResult({ state: 'checking', ...options(res) })
+          return request('/check' + q)
+        }).then(res => {
+          if (alive) setResult({ state: 'done', health: res.health, ...options(res) })
+        }).catch(err => {
+          if (alive) setResult(current => ({ ...current, state: 'failed', health: null, error: errorText(err) }))
+        })
       }, CHECK_DEBOUNCE_MS)
       return () => { alive = false; clearTimeout(t) }
     }, [key])
@@ -972,7 +991,7 @@ function createAgentModelApp(env) {
     const health = check.health
     const custom = isCustom(value.provider)
     // Don't offer unverified levels while checking. Keep saved values editable.
-    const offered = (check.state === 'done' ? check.efforts ?? [] : []).filter(l => EFFORTS.includes(l))
+    const offered = (check.efforts ?? []).filter(l => EFFORTS.includes(l))
     const levels = value.reasoning_effort && offered.indexOf(value.reasoning_effort) < 0 ? offered.concat([value.reasoning_effort]) : offered
     return h('div', { className: 'bm-route' },
       h('div', { className: 'bm-field-row' },
@@ -993,19 +1012,21 @@ function createAgentModelApp(env) {
             emptyText: !value.provider ? 'Choose a provider first' : (custom ? 'Type the model id your endpoint serves' : 'No model list for this provider \u2014 type a model id'),
             onChange: v => set({ model: v })
           })),
+        levels.length || check.fast ? h('div', { className: 'bm-model-options' },
         levels.length ? h('div', { className: 'bm-field bm-field--effort' },
-          h('span', null, 'Thinking'),
+          h('span', null, 'Effort'),
           h(Select, {
             className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
             value: value.reasoning_effort || '',
             options: [{ value: '', label: 'Default', hint: 'bot setting' }].concat(levels.map(l => ({ value: l, label: EFFORT_LABEL[l] || l }))),
-            title: 'Thinking level for this model. Default keeps the bot\u2019s own setting.',
-            label: 'Thinking level',
+            title: 'Effort for this model. Default keeps the bot\u2019s own setting.',
+            label: 'Effort',
             minWidth: 150,
             onChange: v => set({ reasoning_effort: v })
           },
           h('span', { className: 'bm-ellipsis' }, value.reasoning_effort ? (EFFORT_LABEL[value.reasoning_effort] || value.reasoning_effort) : 'Default'),
-          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE'))) : null),
+          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE'))) : null,
+        check.fast ? h(FastField, { tier: props.tier, onChange: props.setTier }) : null) : null),
       showUrl
         ? h('label', { className: 'bm-field' },
             h('span', null, 'Base URL (custom endpoints only)'),
@@ -1015,13 +1036,6 @@ function createAgentModelApp(env) {
             }))
         : h('button', { type: 'button', className: 'bm-link', onClick: () => setShowUrl(true) }, '+ Custom base URL'),
       h('div', { className: 'bm-check' },
-        check.fast ? h('button', { type: 'button', className: 'bm-fast-supported bm-tag',
-          title: 'Change Fast mode for all supported models in this rule',
-          onClick: e => {
-            const speed = e.currentTarget.closest('.bm-chain')?.querySelector('.bm-speed-select')
-            speed?.focus()
-            speed?.click()
-          } }, props.tier === 'fast' ? 'Fast: On' : props.tier === 'normal' ? 'Fast: Off' : 'Fast: Agent setting') : null,
         check.state === 'checking' ? h('span', { className: 'bm-muted' }, 'Checking model\u2026') : null,
         check.state === 'failed' ? h('span', { className: 'bm-muted' }, 'Could not check: ' + check.error) : null,
         check.state === 'done' && health && health.status === 'ok' ? h('span', { className: 'bm-ok' }, '\u2713 Available') : null,
@@ -1037,6 +1051,16 @@ function createAgentModelApp(env) {
     { value: 'normal', label: 'Normal' },
     { value: 'fast', label: 'Fast' }
   ]
+
+  function FastField({ tier, onChange }) {
+    return h('div', { className: 'bm-field bm-fast-field' },
+      h('span', null, 'Fast mode · shared'),
+      h(Select, { className: 'bm-effort-wrap', buttonClass: 'bm-input bm-speed-select bm-fast-supported',
+        label: 'Fast mode', title: 'Shared by all compatible models in this rule. Fast may cost more.',
+        options: SPEED, value: tier, onChange },
+      h('span', { className: 'bm-ellipsis' }, SPEED.find(o => o.value === tier)?.label),
+      h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')))
+  }
 
   const COMPACTION = [
     { value: 'default', label: 'Keep agent setting' },
@@ -1158,7 +1182,7 @@ function createAgentModelApp(env) {
         h('div', { className: 'bm-fb-head' },
           h('span', { className: 'bm-fb-title' }, title),
           chain.length > 1 ? tools(i) : null),
-        h(RouteFields, { value: r, tier, reportFast, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
+        h(RouteFields, { value: r, tier, setTier, reportFast, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
     }
     const tools = i => h('span', { className: 'bm-fb-tools' },
       h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: i === 1 ? 'Make this the default model' : 'Try this one earlier', 'aria-label': i === 1 ? 'Make fallback 1 the default model' : 'Move ' + (i ? 'fallback ' + i : 'default model') + ' up', onClick: () => moveAt(i, -1) }, '\u2191'),
@@ -1221,7 +1245,7 @@ function createAgentModelApp(env) {
 
     return h(Modal, {
       title: rule ? 'Edit rule' : 'New rule',
-      wide: true,
+      ruleEditor: true,
       onClose: props.onClose,
       footer: [
         members ? h('span', { key: 'n', className: 'bm-muted bm-foot-note' }, 'Model changes apply to ' + members + ' agent' + (members === 1 ? '' : 's') + '.') : null,
@@ -1244,14 +1268,8 @@ function createAgentModelApp(env) {
       // One keyed list, so React keeps each model's fields (and its check) as it changes role.
       h('fieldset', Object.assign({ className: cx('bm-fieldset', 'bm-chain', dropAt && dropAt.k === '__end' && 'bm-fieldset--drop') }, sectionDrop),
         h('legend', null, 'Models'),
-        fastRoutes.size || tier !== 'default' ? h('div', { className: 'bm-field' },
-          h('span', null, 'Fast mode'),
-          h(Select, {
-            className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select bm-speed-select',
-            label: 'Fast mode', options: SPEED, value: tier, onChange: setTier
-          }, h('span', null, SPEED.find(o => o.value === tier)?.label),
-          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')),
-          h('small', null, 'Applies to all supported models in this rule. Fast may cost more.')) : null,
+        fastRoutes.size ? h('p', { className: 'bm-muted bm-fb-help' }, 'Fast mode is shared across compatible models and may cost more. Effort is set per model.')
+          : tier !== 'default' ? h(FastField, { tier, onChange: setTier }) : null,
         [routeItem(chain[0], 0),
           h('div', { key: '__help', className: 'bm-chain-sep' },
             h('div', { className: 'bm-chain-sep-title' }, 'Fallback models'),
@@ -1532,6 +1550,9 @@ function createAgentModelApp(env) {
       return () => { mounted.current = false; window.clearInterval(timer) }
     }, [load])
     const [deleting, setDeleting] = useState(null)
+    const [deleteError, setDeleteError] = useState('')
+    const canDelete = row => !row.read_only && (row.can_delete ?? data?.management)
+    const deleteTarget = deleting && data?.accounts.find(r => accountKey(r) === accountKey(deleting))
     const [renaming, setRenaming] = useState(null)
     const [aliasError, setAliasError] = useState('')
     const change = async (row, operation = 'park', alias) => {
@@ -1545,14 +1566,15 @@ function createAgentModelApp(env) {
           await poolPost('/alias', { ...account, alias })
           setRenaming(null)
         } else if (operation === 'delete') {
-          setDeleting(null)
+          setDeleteError('')
           await poolPost('/delete', { ...account, confirm: true })
+          setDeleting(null)
         } else await poolPost('/park', { ...account, parked: row.status !== 'Parked' })
         await inflight.current
         mutating.current = false
         await load()
       } catch (e) {
-        if (mounted.current) (operation === 'alias' ? setAliasError : setError)(errorText(e))
+        if (mounted.current) (operation === 'alias' ? setAliasError : operation === 'delete' ? setDeleteError : setError)(errorText(e))
       } finally {
         mutating.current = false
         if (mounted.current) setBusy(false)
@@ -1649,8 +1671,13 @@ function createAgentModelApp(env) {
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M2 12Q12 -3 22 12Q12 27 2 12Z' }), h('circle', { cx: 12, cy: 12, r: 3 }),
                     masked ? h('path', { d: 'M3 3L21 21' }) : null)),
-                !row.read_only && h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: !data.management || busy,
-                  title: parkNote || 'Delete account', 'aria-label': 'Delete ' + name, onClick: () => setDeleting(row) },
+                !row.read_only && h(Btn, { variant: 'ghost', className: 'bm-trash', disabled: busy,
+                  title: canDelete(row) ? 'Delete account' : parkNote, 'aria-label': 'Delete ' + name,
+                  onClick: () => {
+                    if (!canDelete(row)) return setError(row.can_delete == null ? 'Restart Hermes to load account removal support.' : parkNote)
+                    setDeleteError('')
+                    setDeleting(row)
+                  } },
                   h('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, 'aria-hidden': true },
                     h('path', { d: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7' })))))
           })),
@@ -1661,20 +1688,93 @@ function createAgentModelApp(env) {
       renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
         onSave: alias => change(renaming, 'alias', alias) }) : null,
       deleting ? h(Modal, {
-        title: 'Delete account?', onClose: () => setDeleting(null),
+        title: 'Delete account?', onClose: () => { if (!busy) setDeleting(null) },
         footer: [
-          h(Btn, { key: 'cancel', variant: 'ghost', onClick: () => setDeleting(null) }, 'Cancel'),
-          h(Btn, { key: 'delete', variant: 'danger', disabled: busy || !data.management,
-            onClick: () => change(deleting, 'delete') }, 'Delete')
+          h(Btn, { key: 'cancel', variant: 'ghost', disabled: busy, onClick: () => setDeleting(null) }, 'Cancel'),
+          h(Btn, { key: 'delete', variant: 'danger', disabled: busy || !deleteTarget || !canDelete(deleteTarget),
+            onClick: () => change(deleting, 'delete') }, busy ? 'Deleting…' : 'Delete')
         ]
       }, h('p', null, 'Remove ', h('strong', null, deleting.alias || deleting.label), deleting.alias ? ' · ' + deleting.label : '', ' (', deleting.provider, ' · ', deleting.id,
-        ') from the shared Hermes pool? This affects all agents using it. You may need to sign in again.')) : null,
+        ') from the shared Hermes pool? This affects all agents using it. It does not delete the provider account.'),
+      deleteError || !deleteTarget || !canDelete(deleteTarget) ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' },
+        deleteError || 'This login is no longer removable. Close this dialog and refresh Account Config.') : null) : null,
       add ? h(AddAccount, { options: add, onClose: () => setAdd(null), onAdded }) : null)
   }
 
+  // These settings are owned by Hermes, with a separate revision per section.
+  // Don't let a plugin config write invalidate pending edits in the profile form.
+  function AgentSection({ bot, section, dirty, saving, setSaving, onChanged }) {
+    const [view, setView] = useState(null)
+    const [pending, setPending] = useState(null)
+    const [error, setError] = useState('')
+    const [notice, setNotice] = useState('')
+    const [refresh, setRefresh] = useState(0)
+    const plugins = section === 'plugins'
+    const path = '/agent/' + section
+    const accept = result => {
+      if (result.bot !== bot || !result.revision || !Array.isArray(result[section])) throw new Error('Could not verify agent settings.')
+      setView(result)
+    }
+    useEffect(() => {
+      let current = true
+      setError('')
+      setView(null)
+      request(path + '?bot=' + encodeURIComponent(bot)).then(res => { if (current) accept(res) })
+        .catch(e => { if (current) setError(errorText(e)) })
+      return () => { current = false }
+    }, [path, bot, refresh])
+    const apply = async () => {
+      if (!pending || dirty) return
+      const { item, schedule } = pending
+      const patch = plugins ? { name: item.name, enabled: !item.enabled }
+        : schedule == null ? { id: item.id, enabled: !item.enabled } : { id: item.id, schedule: schedule.trim() }
+      setError('')
+      setSaving(true)
+      try {
+        const res = await request(path, { method: 'POST', timeoutMs: plugins ? 200000 : 100000, body: { bot, revision: view.revision, ...patch } })
+        accept(res)
+        setPending(null)
+        setNotice(plugins ? 'Plugin updated. Restart the agent to load the change.' : 'Routine updated.')
+        if (plugins) await onChanged()
+      } catch (e) { setError(errorText(e)) } finally { setSaving(false) }
+    }
+    const start = action => { setError(''); setNotice(''); setPending(action) }
+    return h('div', { className: 'bm-section' },
+      dirty ? h('p', { className: 'bm-banner bm-banner--warn' }, 'Save your profile edits before changing ' + section + '.') : null,
+      error ? h('div', { className: 'bm-banner bm-banner--error', role: 'alert' }, error, ' ',
+        h(Btn, { onClick: () => { start(null); setRefresh(n => n + 1) } }, 'Reload')) : null,
+      notice ? h('p', { className: 'bm-ok', role: 'status' }, notice) : null,
+      !view ? (error ? null : h('p', { className: 'bm-muted' }, 'Loading ' + section + '…')) :
+        !view[section].length ? h('p', { className: 'bm-muted' }, plugins ? 'No plugins installed for this agent.' : 'No routines scheduled for this agent.') :
+        h('div', null, h('p', { className: 'bm-muted' }, plugins ? 'Installed plugins · Changes apply to this agent only.' : 'Scheduled routines · Confirm a change to apply it immediately.'),
+          view[section].map(item => {
+            const name = item.name || item.id
+            const action = plugins ? (item.enabled ? 'Disable' : 'Enable') : (item.enabled ? 'Pause' : 'Resume')
+            const locked = dirty || !!item.locked || !!pending
+            const editing = pending?.item === item
+            return h('div', { key: plugins ? name : item.id, className: 'bm-section-item' },
+              h('div', { className: 'bm-section-line' }, h('div', { className: 'bm-section-label' },
+                h('strong', null, name), h('small', { className: 'bm-muted' },
+                  [plugins ? item.version : item.schedule, plugins ? (item.enabled ? 'Enabled' : 'Disabled') : item.state].filter(Boolean).join(' · ')),
+                item.reason ? h('small', { className: 'bm-muted' }, item.reason) : null),
+              !editing && !plugins ? h(Btn, { disabled: locked || item.schedule_locked, onClick: () => start({ item, schedule: item.schedule }) }, 'Edit schedule') : null,
+              !editing ? h(Btn, { disabled: locked, 'aria-label': action + ' ' + name, onClick: () => start({ item }) }, action) : null),
+              editing ? h('div', { className: 'bm-section-confirm' },
+                pending.schedule == null ? h('p', null, action + ' ' + name + ' for ' + bot + '?',
+                  plugins ? ' Hermes may sync dependencies. This can take a few minutes.' : null) :
+                  h('label', { className: 'bm-field' }, h('span', null, 'New schedule · e.g. every 2h or 0 9 * * *'),
+                    h('input', { className: 'bm-input', autoFocus: true, 'aria-label': 'Schedule for ' + name, value: pending.schedule,
+                      onChange: e => setPending({ item, schedule: e.target.value }) })),
+                h('div', { className: 'bm-section-line' }, h(Btn, { onClick: () => start(null) }, 'Back'),
+                  h(Btn, { variant: 'primary', disabled: dirty || (pending.schedule != null && (!pending.schedule.trim() || pending.schedule.trim() === item.schedule)), onClick: apply }, saving ? 'Applying…' : 'Confirm'))) : null)
+          })))
+  }
+
   function AgentEditor({ bot, onClose, onSaved }) {
+    const original = useRef(null)
     const [draft, setDraft] = useState(null)
     const [tab, setTab] = useState('Profile')
+    const section = tab === 'Plugins' || tab === 'Routines' ? tab.toLowerCase() : null
     const [query, setQuery] = useState('')
     const [error, setError] = useState('')
     const [saving, setSaving] = useState(false)
@@ -1683,6 +1783,7 @@ function createAgentModelApp(env) {
       request('/agent?bot=' + encodeURIComponent(bot.name)).then(res => {
         if (!alive) return
         if (res.bot !== bot.name || !res.revision || !Array.isArray(res.skills)) throw new Error('Unable to load agent settings.')
+        original.current = res
         setDraft(res)
       }).catch(e => { if (alive) setError(errorText(e)) })
       return () => { alive = false }
@@ -1699,6 +1800,13 @@ function createAgentModelApp(env) {
         onSaved()
       } catch (e) { setError(errorText(e)); setSaving(false) }
     }
+    const refreshProfile = async () => {
+      const res = await request('/agent?bot=' + encodeURIComponent(bot.name))
+      if (res.bot !== bot.name || !res.revision || !Array.isArray(res.skills)) throw new Error('Reopen the agent to refresh its profile.')
+      original.current = res
+      setDraft(res)
+    }
+    const dirty = JSON.stringify(draft) !== JSON.stringify(original.current)
     const visible = draft?.skills.filter(s => s.name.toLowerCase().includes(query.trim().toLowerCase())) || []
     const field = (key, label, rows) => h('label', { className: 'bm-field' }, h('span', null, label),
       h(rows ? 'textarea' : 'input', {
@@ -1709,14 +1817,15 @@ function createAgentModelApp(env) {
       wide: true, title: 'Configure agent', onClose: () => { if (!saving) onClose() },
       footer: [
         h('small', { key: 'id', className: 'bm-muted bm-foot-note bm-ellipsis', title: bot.name }, bot.name),
-        h(Btn, { key: 'cancel', variant: 'ghost', disabled: saving, onClick: onClose }, 'Cancel'),
-        h(Btn, { key: 'save', variant: 'primary', disabled: !draft?.name.trim() || saving, onClick: save }, saving ? 'Saving…' : 'Save agent')
+        h(Btn, { key: 'cancel', variant: 'ghost', disabled: saving, onClick: onClose }, section && !dirty ? 'Done' : 'Cancel'),
+        (!section || dirty) && h(Btn, { key: 'save', variant: 'primary', disabled: !draft?.name.trim() || saving, onClick: save }, saving ? 'Saving…' : 'Save agent')
       ]
     }, error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
     !draft ? (error ? null : h('p', { className: 'bm-muted' }, 'Loading agent…')) :
       h('fieldset', { className: 'bm-agent-editor', disabled: saving },
-        h('div', { className: 'bm-agent-tabs' }, ['Profile', 'SOUL.md', 'Skills'].map(label =>
+        h('div', { className: 'bm-agent-tabs' }, ['Profile', 'SOUL.md', 'Skills', 'Plugins', 'Routines'].map(label =>
           h(Btn, { key: label, variant: tab === label ? null : 'ghost', 'aria-pressed': tab === label, onClick: () => setTab(label) }, label))),
+        section ? h(AgentSection, { key: section, section, bot: bot.name, dirty, saving, setSaving, onChanged: refreshProfile }) :
         tab === 'Profile' ? h('div', null, field('name', 'Display name'), field('description', 'Description', 4),
           h('small', { className: 'bm-muted' }, 'Renaming keeps the profile ID, chats and rule assignments unchanged.'))
           : tab === 'SOUL.md' ? h('div', null, field('soul', 'SOUL.md', 14),
@@ -1731,6 +1840,18 @@ function createAgentModelApp(env) {
               : h('p', { className: 'bm-muted' }, draft.skills.length ? 'No matching skills.' : 'No installed skills.'))))
   }
 
+  function TaskOverride({ agent, live, onClose }) {
+    const { task, board, run } = live.pin
+    return h(Modal, { title: 'Task override', onClose, footer: h(Btn, { onClick: onClose }, 'Close') },
+      h('p', null, board + ' / ' + task + ' · run ' + run),
+      h('p', null, 'Running: ' + routeText(live)),
+      h('p', null, 'Agent default: ' + (agent.primary ? routeText(agent.primary) : 'Not configured')),
+      h('p', null, 'This task has its own model. Editing or reapplying the rule will not remove the task override.'),
+      h('p', { className: 'bm-muted' }, 'When the override is no longer needed, run this in Hermes CLI to restore the profile rule for the next dispatch. The current run will not switch.'),
+      h('code', { style: { display: 'block', overflowWrap: 'anywhere', userSelect: 'text' } },
+        'hermes kanban --board ' + board + ' set-model ' + task + ' none'))
+  }
+
   function AgentModelPage() {
     const activity = useActivity()
     const running = activity.running
@@ -1739,6 +1860,10 @@ function createAgentModelApp(env) {
     const [busy, setBusy] = useState(false)
     const [refreshing, setRefreshing] = useState(false)
     const [agent, setAgent] = useState(null)
+    const [selectedPin, setPin] = useState(null)
+    const pinRoute = activity.current[selectedPin?.name]
+    const pinAgent = selectedPin && pinRoute?.pin && ['task', 'run', 'board'].every(k => selectedPin[k] === pinRoute.pin[k])
+      ? state?.bots.find(b => b.name === selectedPin.name) : null
     const [editor, setEditor] = useState(null)
     const [confirm, setConfirm] = useState(null)
     // Each board refresh bumps this; a newer request retires the previous effect's response.
@@ -1986,7 +2111,7 @@ function createAgentModelApp(env) {
       body = h('div', { className: 'bm-muted bm-loading' }, 'Loading bots\u2026')
     } else {
       const renderChip = (bot, rule) => h(BotChip, {
-        key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, onChat: openChat, onConfigure: setAgent, showUsage, usage
+        key: bot.name, bot, rule, rules: state.rules, health: state.health, busy, onMove: move, onChat: openChat, onConfigure: setAgent, onPin: setPin, showUsage, usage
       })
       const rank = list => rankBots(list, usage)
       body = h('div', { className: 'bm-body' },
@@ -2037,6 +2162,7 @@ function createAgentModelApp(env) {
       body,
       state ? h(AccountPool, { bots: state.bots, activity, showUsage }) : null,
       env.version ? h('footer', { className: 'bm-zone bm-version' }, 'v ' + env.version) : null,
+      pinAgent ? h(TaskOverride, { agent: pinAgent, live: pinRoute, onClose: () => setPin(null) }) : null,
       agent ? h(AgentEditor, { key: agent.name, bot: agent, onClose: () => setAgent(null), onSaved: () => {
         setAgent(null)
         toast('ok', 'Agent settings saved')
@@ -2176,6 +2302,8 @@ const AGENT_MODEL_CSS = `
 }
 @media (prefers-reduced-motion: reduce) { .bm-avatar--running::after { animation: none; } }
 .bm-chip-main { min-width: 0; flex: 1; }
+.bm-task-pin { display: block; border: 0; background: transparent; color: var(--bm-warn-c); font: inherit; font-size: 11px; padding: 2px 0 0; cursor: pointer; text-align: left; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.bm-task-pin:hover { text-decoration: underline; }
 .bm-chip-name { display: flex; align-items: center; gap: 6px; font-weight: 500; min-width: 0; }
 .bm-chip-sub { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--bm-muted); min-width: 0; }
 .bm-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--bm-border); color: var(--bm-muted); font-weight: 400; }
@@ -2217,15 +2345,20 @@ const AGENT_MODEL_CSS = `
 .bm-card--lifted { opacity: .5; }
 .bm-card--slot-before { box-shadow: -3px 0 0 0 var(--bm-accent); }
 .bm-card--slot-after { box-shadow: 3px 0 0 0 var(--bm-accent); }
-.bm-field--effort { flex: 0 0 112px; }
+.bm-model-options { display: flex; gap: 10px; flex: 0 0 auto; }
+.bm-model-options .bm-field--effort { width: 116px; }
+.bm-model-options .bm-fast-field { width: 164px; }
 .bm-select { position: relative; display: inline-flex; min-width: 0; }
 .bm-effort-wrap { display: flex; width: 100%; }
 .bm-select-btn { font: inherit; }
-.bm-input.bm-effort-select { font-weight: 400; display: flex; align-items: center; justify-content: space-between; gap: 4px; text-align: left; cursor: pointer; }
+.bm-input.bm-effort-select, .bm-input.bm-speed-select { font-weight: 400; display: flex; align-items: center; justify-content: space-between; gap: 4px; text-align: left; cursor: pointer; }
 .bm-select-caret { flex: none; color: var(--bm-muted); font-size: 11px; }
 .bm-select-list { min-width: 0; }
 .bm-move-wrap { position: relative; display: grid; place-items: center; flex: 0 0 26px; height: 26px; padding: 0; border: 1px solid var(--bm-border); border-radius: 6px; }
-.bm-move-wrap:hover { background: var(--bm-hover); }
+.bm-agent-settings { display: grid; place-items: center; color: var(--bm-muted); background: transparent; border: 1px solid var(--bm-border); border-radius: 6px; width: 20px; height: 20px; flex: none; padding: 0; cursor: pointer; }
+.bm-agent-settings:focus-visible { outline: 2px solid var(--bm-accent); outline-offset: 1px; }
+.bm-agent-settings:hover { color: var(--bm-fg); }
+.bm-agent-settings:hover, .bm-move-wrap:hover { background: var(--bm-hover); }
 .bm-usage:focus-visible, .bm-move-wrap:focus-within { outline: 2px solid var(--bm-accent); outline-offset: 1px; }
 .bm-move { position: absolute; inset: 0; display: grid; place-items: center; width: 100%; height: 100%; padding: 0; border: 0; border-radius: inherit; background: transparent; color: inherit; cursor: pointer; }
 .bm-move:focus-visible { outline: none; }
@@ -2293,19 +2426,32 @@ const AGENT_MODEL_CSS = `
 .bm-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--bm-muted); min-width: 0; }
 .bm-field > span { font-weight: 500; }
 .bm-field-row { display: flex; gap: 10px; }
-.bm-field-row .bm-field:first-child { width: 38%; flex-shrink: 0; }
+.bm-field-row > .bm-field:first-child { width: 24%; flex-shrink: 0; }
+.bm-route { container-type: inline-size; }
+@container (max-width: 660px) {
+  .bm-field-row { flex-wrap: wrap; }
+  .bm-field-row > .bm-field:first-child { width: 38%; }
+  .bm-model-options { flex: 1 1 100%; min-width: 0; }
+  .bm-model-options .bm-field { width: auto; flex: 1; }
+  .bm-model-options .bm-fast-field { flex: 1.4; }
+}
 .bm-field--grow { flex: 1; }
 .bm-fieldset { border: 1px solid var(--bm-border); border-radius: 8px; padding: 8px 12px 10px; margin: 0 0 12px; }
 .bm-fieldset legend { padding: 0 4px; font-weight: 600; font-size: 12px; }
 .bm-check-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .bm-route { display: flex; flex-direction: column; }
-.bm-fast-supported { margin-right: 8px; background: transparent; color: var(--bm-accent); cursor: pointer; font-size: 12px; }
-.bm-fast-supported:hover { border-color: currentColor; }
 .bm-check { min-height: 18px; font-size: 12px; margin-top: 6px; }
 .bm-overlay { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: start center; background: rgba(0,0,0,.45); padding: max(20px, 8vh) 20px 20px; overflow: auto; }
 .bm-modal { width: min(440px, 100%); max-height: calc(100vh - max(20px, 8vh) - 20px); display: flex; flex-direction: column; background: var(--bm-elev); color: var(--bm-fg); border: 1px solid var(--bm-border); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
 .bm-agent-editor { border: 0; padding: 0; margin: 0; min-width: 0; }
-.bm-agent-tabs { display: flex; gap: 4px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--bm-border); }
+.bm-section { font-size: 13px; }
+.bm-section-line { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bm-section-item { border-top: 1px solid var(--bm-border); padding: 10px 0; overflow-wrap: anywhere; }
+.bm-section-label { flex: 1 1 150px; min-width: 0; }
+.bm-section-label small { display: block; margin-top: 3px; }
+.bm-section-confirm { margin-top: 8px; padding: 10px; border-radius: 6px; background: var(--bm-hover); }
+.bm-section-confirm .bm-section-line { justify-content: flex-end; }
+.bm-agent-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 12px; margin-bottom: 14px; border-bottom: 1px solid var(--bm-border); }
 .bm-agent-tabs [aria-pressed=true] { color: var(--bm-accent); border-color: var(--bm-accent); }
 .bm-agent-editor textarea.bm-input { height: auto; padding: 8px; line-height: 1.5; resize: vertical; }
 .bm-agent-editor .bm-soul { font-family: ui-monospace, monospace; }
@@ -2313,6 +2459,7 @@ const AGENT_MODEL_CSS = `
 .bm-agent-skills label { display: flex; gap: 6px; align-items: center; font-size: 13px; padding: 5px; overflow-wrap: anywhere; cursor: pointer; }
 .bm-agent-skills input { accent-color: var(--bm-accent); }
 .bm-modal--wide { width: min(600px, 100%); }
+.bm-modal--rule { width: min(860px, 100%); min-width: 0; }
 .bm-modal-head { padding: 16px 18px 6px; }
 .bm-modal-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
 .bm-modal-body { padding: 8px 18px; overflow: auto; }
@@ -2370,7 +2517,7 @@ const AGENT_MODEL_CSS = `
 .bm-banner--warn { border-color: color-mix(in srgb, var(--bm-warn-c) 60%, transparent); color: var(--bm-warn-c); }
 .bm-banner p { margin: 6px 0; }
 .bm-loading { padding: 40px 0; text-align: center; }
-.bm-toasts { position: fixed; right: 20px; bottom: 20px; z-index: 1100; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 40px)); }
+.bm-toasts { position: fixed; right: 20px; bottom: 20px; z-index: 990; display: flex; flex-direction: column; gap: 8px; max-width: min(420px, calc(100vw - 40px)); }
 .bm-toast { padding: 9px 12px; border-radius: 8px; border: 1px solid var(--bm-border); background: var(--bm-elev); color: var(--bm-fg); box-shadow: 0 8px 24px rgba(0,0,0,.25); cursor: pointer; font-size: 12px; line-height: 1.4; }
 .bm-toast--ok { border-left: 3px solid var(--bm-ok-c); }
 .bm-toast--error { border-left: 3px solid var(--bm-err-c); }
