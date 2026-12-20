@@ -8,9 +8,11 @@ bots ARE profiles). Assigning a bot to a rule updates only the keys a rule owns 
 
 Cross-profile scope: this backend runs in one Hermes process but reads every live profile under
 the Hermes root (config, and ``state.db`` read-only for usage/activity) and, on a rule change,
-writes the rule-owned keys of every member profile. Nothing else in another profile is touched.
+writes the rule-owned keys of every member profile. The separate agent editor is root-only.
 
 Routes
+  GET    /agent                 ``?bot=``: editable profile, local skill toggles and revision
+  POST   /agent                 save changed fields against that revision; never rename a profile id
   GET    /state                 rules, bots, model health (``?wait=1`` waits for provider catalogs)
   GET    /usage                 ``?bot=``: seven-day and all-time session token counts
   GET    /usage/all             same counts for every live bot, keyed by canonical name
@@ -98,6 +100,7 @@ def _load_core(filename="agent_model_core.py"):
 core = _load_core()
 account_pool = _load_core("account_pool.py")
 profile_enable = _load_core("profile_enable.py")
+agent_editor = _load_core("agent_editor.py")
 
 
 # --------------------------------------------------------------------------------------------
@@ -607,6 +610,34 @@ def _mutation_response(data: dict, applied: Optional[list] = None) -> dict:
 # Routes
 # --------------------------------------------------------------------------------------------
 
+def _agent_request(bot, body=None):
+    from fastapi.responses import JSONResponse
+    root = _hermes_root()
+    # The same request-home AND secret-scope guard as shared account management.
+    if account_pool.management_block(root):
+        raise HTTPException(403, "Switch Hermes to the default profile to edit agents.")
+    try:
+        result = agent_editor.request(root, bot, body)
+    except HTTPException:
+        raise
+    except (ImportError, SystemExit):
+        raise HTTPException(503, "Agent editing requires an updated Hermes runtime.") from None
+    except Exception:
+        # Parse and filesystem errors can contain profile content and absolute paths.
+        raise HTTPException(409, "Could not access the agent safely. Reload before retrying.") from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/agent")
+def get_agent(bot: str):
+    return _agent_request(bot)
+
+
+@router.post("/agent")
+def save_agent(body: dict = Body(...)):
+    return _agent_request(body.get("bot"), body)
+
+
 @router.get("/state")
 def get_state(wait: bool = Query(False, description="Wait for provider catalogs before answering")):
     try:
@@ -1064,6 +1095,9 @@ def update_rule(rule_id: str, body: dict = Body(...)):
         if "fallbacks" in body or "fallback" in body:
             patch["fallbacks"] = _fallbacks_of(body)
         try:
+            if ('expected_updated_at' in body and
+                    body['expected_updated_at'] != store.find(data, rule_id).get('updated_at')):
+                raise HTTPException(status_code=409, detail='This rule changed elsewhere. Close and reopen it before saving.')
             rule = store.update(data, rule_id, patch)
             _validate_speed(rule)
         except KeyError:

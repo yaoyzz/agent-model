@@ -80,10 +80,21 @@
       session: { remaining: i ? 12 : 50, reset_at: Date.now() / 1000 + 8300 },
       bots: i ? [] : [{ name: 'planner', model: SOL.model }]
     }))
+    const profiles = new Map()
     const api = async (path, opts = {}) => {
       await new Promise(r => setTimeout(r, 120))
       const body = opts.body ? JSON.parse(opts.body) : undefined
       if (path.startsWith('/state')) return state()
+      if (path.startsWith('/agent?')) {
+        const bot = new URLSearchParams(path.split('?')[1]).get('bot')
+        return profiles.get(bot) || { bot, revision: 'preview', name: bot, description: 'Preview agent',
+          soul: 'Review changes carefully.', skills: [{ name: 'maps', enabled: true }, { name: 'pdf', enabled: false }] }
+      }
+      if (path === '/agent') {
+        profiles.set(body.bot, body)
+        Object.assign(bots.find(b => b.name === body.bot), { bot_title: body.name, description: body.description })
+        return body
+      }
       if (path.startsWith('/latest-chat')) throw new Error('Open chats in Hermes, not the preview.')
       if (path === '/account-pool') return { accounts, management: true, signin: [] }
       if (path === '/account-pool/alias') accounts = accounts.map(a => a.provider === body.provider && a.id === body.id

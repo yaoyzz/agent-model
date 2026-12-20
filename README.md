@@ -37,6 +37,7 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 ## Activity and usage
 
+- **Right-click an agent** (or focus it and press **Shift+F10**) to configure its display name, description, `SOUL.md` and enabled skills. The profile ID, chats and rule membership stay the same. Start a new chat to use updated instructions.
 - Agents appear even if they have no Hermes group. Those without a model rule appear in **Unassigned**. Search by the bot title shown in Hermes or its profile ID.
 - The page checks for active turns every five seconds. An online gateway alone does not trigger the ring. Reduced-motion settings keep the ring still. Turns without a recorded lease may not appear.
 - **Order:** in every rule card and in *Unassigned*, running agents come first, then the rest by seven-day token usage, most first. Agents with equal or unknown counts keep board order.
@@ -47,7 +48,7 @@ Rules show a **⚠ warning sign** when their model is outdated or can no longer 
 
 The bottom of the Agent Model page lists the **shared Hermes credential pool** on Desktop and the web dashboard. The list refreshes while visible. **Session left** appears before **Weekly left**. Each bar measures remaining quota, not spent quota, shifting from green through amber to red as the balance falls. The provider marks and meter styling are adapted from [Token Monitor](https://github.com/Javis603/token-monitor) (see [license](THIRD_PARTY_NOTICES.txt)); unknown providers use initials. Weekly quota is ranked by percentage points remaining per hour until reset; accounts without a weekly reading are ranked separately by session quota. Missing, stale, or already-reset windows show `—` rather than an estimated balance. Live quota windows are currently read for Anthropic and Codex OAuth accounts. Session resets count down in hours and minutes, weekly resets in days and hours.
 
-The header shows **(in rotation/total logins)** across visible and hidden accounts. Parked, unavailable and account-wide limited logins are outside rotation. A model-only cooldown does not remove a login from other models. A verified native Claude Code login can appear even when no profile has a saved Anthropic row. This uses a read-only, non-refreshing preview and respects external-login and suppression settings. **External** marks a login managed outside the shared pool; its usage and alias are available but it cannot be parked or deleted from this page.
+The header shows **(verified active or available / total logins)** across visible and hidden accounts. Missing or stale usage is **Unknown**, not proof of availability or a ban. **Sign-in required** points to an authentication issue. **Suspended** requires an explicit provider signal; access denials and other failures are reported separately. These labels do not park accounts or change Hermes selection. A model-only cooldown does not remove a login from other models. A verified native Claude Code login can appear even when no profile has a saved Anthropic row. This uses a read-only, non-refreshing preview and respects external-login and suppression settings. **External** marks a login managed outside the shared pool; its usage and alias are available but it cannot be parked or deleted from this page.
 
 **Live assignments.** The rule board and account rows use the same five-second activity snapshot. The latest main-call model wins over the configured model and older tracker readings. Each live conversation follows its compression continuations, not forks. A recent tracker account ID takes priority. If tracking is missing and the profile has just one account for that provider in the shared pool, the row shows **(inferred)**. For a measured native Anthropic call without a pool row, an inferred match requires the worker’s read-only fallback to match the visible Claude Code login. Otherwise the agent and model appear under **Account unconfirmed**, not under a guessed account. For multi-login providers, **Tracking off** means the agent’s profile has no enabled Account Pool tracker. Without a reliable login ID the page does not assume the highest-ranked account handled the request. Concurrent turns on the same agent, model and account are counted together (×2, ×3, etc.). Running turns on hidden logins are listed without exposing those account names.
 
@@ -74,7 +75,8 @@ Hermes 1.0.6 has no plugin callback at the exact pick. A selection before refres
   endpoints can set a base URL. Drag a rule card by its blank space onto the left or right half of
   another card to reorder rules, or focus the card and use the arrow keys. A drag that starts on a
   bot moves the bot, not the rule.
-- **Fast mode**: a Fast badge marks eligible models in the editor. Hermes has one speed setting per agent, so the rule offers one menu across those models: *Keep agent setting* (no change), *Normal* or *Fast*. Fast can cost more and the selected account must have access. Choosing *Keep agent setting* does not undo a previous Fast selection; choose *Normal* to turn it off.
+- **Model changes**: saving a changed default, fallback or endpoint shows a review step before applying it. A name-only edit does not rewrite model settings. If another editor saved a newer rule, close and reopen yours before retrying.
+- **Fast mode**: click the Fast badge on any eligible model to open the shared speed selector. Hermes has one speed setting per agent, so the rule offers one menu across those models: *Keep agent setting* (no change), *Normal* or *Fast*. Fast can cost more and the selected account must have access. Choosing *Keep agent setting* does not undo a previous Fast selection; choose *Normal* to turn it off.
 - **Thinking level per model**: where available the **Thinking** menu offers *Default* (keep
   the agent's own `agent.reasoning_effort`), *Off*, or a level Hermes offers for that model
   (minimal … max/ultra). Hermes keys levels by model, so a rule cannot give one model two levels.
@@ -208,10 +210,13 @@ of whichever profile started it, but it manages **every** profile under the Herm
 | What | Profiles | Access |
 |---|---|---|
 | `<root>/plugin-data/agent-model/rules.json`, `backups/` | shared by all | read/write |
-| each profile's `config.yaml` | all live profiles | read; write **only** for members of a rule being applied |
+| each profile's `config.yaml` | all live profiles | rule settings for rule members; `skills.disabled` only on explicit agent save |
+| `profile.yaml`, `SOUL.md`, installed skills | one local profile at a time | agent editor under the default home only; skill files are read-only |
 | each profile's `state.db` | all live profiles | read-only (activity, current model, usage) |
 
-Writes to another profile happen only when you assign it to a rule, edit or apply a rule it
+The agent editor requires the default profile, a local file backend and a current revision. Saving can change both display labels, description, `SOUL.md` and global enablement of profile-local skills. Required skills are protected. Per-platform disables remain unchanged. Files are replaced individually with best-effort rollback.
+
+Model writes to another profile happen only when you assign it to a rule, edit or apply a rule it
 follows, or create a rule from it. The only keys written are `model.<key>` (`default`,
 `provider`, and endpoint keys removed on a provider change), `fallback_model`,
 `agent.reasoning_overrides`, optional `agent.service_tier`, the three optional compaction keys above, and the removal of a leftover `fallback_providers` chain. They go through `hermes_cli.config_backend.write_config_keys` as
@@ -235,6 +240,8 @@ The backend is mounted at `/api/plugins/agent-model/`:
 |---|---|---|
 | GET | `/state[?wait=1]` | rules, bots, health map (`wait` blocks briefly for provider catalogs) |
 | GET | `/latest-chat?bot=<profile-id>` | most recently active nonempty local chat, including Bot Chat; returns only `id` and `bot_chat` |
+| GET | `/agent?bot=<profile-id>` | display name, description, SOUL.md, installed skills with enabled/essential flags, and revision |
+| POST | `/agent` | save the edited `{bot, revision, name, description, soul, skills}`; conflicts return 409 |
 | GET | `/account-pool` | shared quota, alias, tracked 24h/7d tokens, status and active agent assignments |
 | POST | `/account-pool/alias` | set `{provider, id, alias}`; an empty alias restores the original |
 | POST | `/account-pool/delete` | confirmed removal `{provider, id, confirm: true}` as the shared pool owner |
@@ -242,7 +249,7 @@ The backend is mounted at `/api/plugins/agent-model/`:
 | GET | `/usage/all` | Seven-day and total counts for every live profile, keyed by profile ID under `usage` |
 | GET | `/usage?bot=<profile-id>` | `last_7_days` and `total` token counts; `null` when unavailable |
 | POST | `/rules` | create `{name, primary:{provider,model,base_url?,reasoning_effort?}, fallbacks:[route, ...], service_tier?:default/normal/fast}` |
-| PATCH | `/rules/{id}` | edit and re-apply the rule to its bots |
+| PATCH | `/rules/{id}` | edit only changed fields; `expected_updated_at` from `/state` guards against stale edits (409); model settings are re-applied on route or parameter edits |
 | DELETE | `/rules/{id}` | delete the rule; its bots become unassigned and their configs are unchanged |
 | POST | `/rules/{id}/apply` | re-apply the rule to every member bot (fixes drift) |
 | POST | `/rules/from-bot` | `{bot}` create "New rule N" from the bot's current models and assign the bot |

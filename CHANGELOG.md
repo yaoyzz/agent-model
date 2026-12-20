@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Right-click an agent or press Shift+F10 to edit its display name, description, SOUL.md and skill toggles without changing its profile ID.
+- Review model substitutions before saving. Title-only edits no longer resend routes; outdated rule editors get a conflict instead of overwriting a newer choice.
+- Open the shared Fast mode setting from any eligible model. Account Config no longer treats missing usage as proof of availability.
+
 - Show Claude Code quota when Hermes uses its native fallback with no saved Anthropic account. A previous provider's tracker record no longer blocks a verified native Claude match; flag disabled tracking rather than guessing between multiple logins.
 - Expose Fast for eligible routes and filter Thinking by model capability. Speed is shared across a rule's compatible routes and stays unchanged by default.
 - Color portraits by Bots team, with one color for agents outside a team.

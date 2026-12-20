@@ -212,7 +212,8 @@ class PoolApiTests(unittest.TestCase):
             remember_account_usage(provider, snap, identity_id=_identity_id_for(provider, entry))
         auth.write_credential_pool(provider, entries)
         before = auth.read_credential_pool(provider)
-        with patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]):
+        with (patch('agent.account_usage_cache.refresh_account_usage_entries_async', return_value=[]),
+              patch.object(self.api.account_pool, '_refresh_inventory')):
             visible = self.client.get('/account-pool').json()['accounts']
             expected = [r['id'] for r in visible if r['provider'] == provider]
             self.assertEqual(expected, ['id1', 'id3', 'id2', 'id0'])
@@ -393,6 +394,167 @@ class PoolApiTests(unittest.TestCase):
             self.assertTrue(applied.wait(3), 'rank the completed refresh without needing a second message')
         self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['fast', 'slow'])
 
+    def test_inventory_requires_live_account_windows_even_with_a_running_bot(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        provider = 'openai-codex'
+        auth.write_credential_pool(provider, [{'id': 'seat', 'auth_type': 'oauth', 'access_token': 'fixture-key'}])
+        now = datetime.now(timezone.utc)
+        live = [dict(id='seat', name='worker', model='test', inferred=False, provider=provider)]
+        weekly = AccountUsageWindow('Weekly', 40, now + timedelta(hours=2))
+        def snapshot(*windows, age=0):
+            return AccountUsageSnapshot(provider, 'test', now - timedelta(hours=age), windows=windows)
+        def row(snap, bots=live):
+            with (patch('agent.account_usage_cache.cached_account_usage', return_value=snap),
+                  patch.object(self.api.account_pool, '_refresh_inventory')):
+                return self.api.account_pool.inventory(self.home, bots, None)['accounts'][0]
+        for snap in (None, snapshot(), snapshot(weekly, age=1),
+                     snapshot(AccountUsageWindow('Weekly', 40, now - timedelta(hours=1))),
+                     snapshot(AccountUsageWindow('Model', 15, None, scope='model'))):
+            account = row(snap)
+            self.assertEqual(account['status'], 'Unknown')
+            self.assertTrue(account['health_detail'])
+            self.assertFalse(account['in_rotation'])
+            self.assertTrue(account['bots'])
+        self.assertEqual(row(snapshot(weekly))['status'], 'Active')
+        self.assertEqual(row(snapshot(weekly), [])['status'], 'Available')
+        self.assertTrue(row(snapshot(weekly))['in_rotation'])
+        self.assertEqual(row(snapshot(AccountUsageWindow('Session', 100, None)))['status'], 'Rate-Limited')
+
+    def test_recovered_rate_limit_marker_does_not_mask_verified_quota_or_new_failure(self):
+        from agent.credential_pool import PooledCredential
+        pool = self.api.account_pool
+        row = PooledCredential.from_dict('openai-codex', dict(id='recovered', auth_type='oauth',
+            access_token='fixture', last_status='ok', failure_reason='rate_limit'))
+        def check(measured, failure=None):
+            return pool._account_health(row, False, None, time.time(), False, measured, [], failure)[0]
+        self.assertEqual(check(True), 'Available')
+        self.assertEqual(check(False), 'Unknown')
+        self.assertEqual(check(False, pool._SIGN_IN), 'Sign-in required')
+
+    def test_pool_faults_override_cached_headroom_without_disclosing_errors(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from datetime import datetime, timezone
+        provider = 'openai-codex'
+        now = time.time()
+        faults = {
+            'revoked': ('Sign-in required', dict(last_status='dead')),
+            'expired': ('Sign-in required', dict(last_error_code=401, last_status='exhausted')),
+            'grant': ('Sign-in required', dict(last_error_reason='invalid_grant')),
+            'blocked': ('Suspended', dict(last_status='dead', last_error_reason='account_deactivated')),
+            'disabled': ('Suspended', dict(last_error_code=403, last_error_message='Your account has been suspended. PRIVATE')),
+            'forbidden': ('Error', dict(last_error_code=403, last_status='exhausted')),
+            'server': ('Error', dict(last_error_code=503, last_status='exhausted')),
+            'failed': ('Error', dict(last_error_reason='PRIVATE')),
+            'inconsistent': ('Error', dict(last_status='ok', last_error_code=500)),
+            'auth': ('Sign-in required', dict(failure_reason='auth')),
+            'suspended': ('Suspended', dict(last_error_reason='suspended')),
+            'limited': ('Rate-Limited', dict(last_error_code=429, last_status='exhausted')),
+            'parked': ('Parked', dict(last_error_reason='parked')),
+            'missing': ('Sign-in required', dict(access_token='')),
+        }
+        auth.write_credential_pool(provider, [dict({'id': key, 'auth_type': 'oauth', 'access_token': 'fixture-' + key,
+            'last_error_message': 'PRIVATE', 'last_status_at': now}, **state) for key, (_, state) in faults.items()])
+        before = auth.read_credential_pool(provider)
+        snap = AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+            AccountUsageWindow('Weekly', 15, None),))
+        with (patch('agent.account_usage_cache.cached_account_usage', return_value=snap),
+              patch.object(self.api.account_pool, '_refresh_inventory')):
+            res = self.client.get('/account-pool')
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn('PRIVATE', res.text)
+        self.assertNotIn('fixture-', res.text)
+        rows = {r['id']: r for r in res.json()['accounts'] if r['provider'] == provider}
+        self.assertEqual({key: r['status'] for key, r in rows.items()}, {key: v[0] for key, v in faults.items()})
+        self.assertFalse(any(r['in_rotation'] for r in rows.values()))
+        self.assertEqual(auth.read_credential_pool(provider), before)
+
+    def test_read_only_usage_failures_are_scoped_sanitized_throttled_and_recoverable(self):
+        import httpx
+        import json
+        import threading
+        from agent import account_usage_cache as cache
+        provider = 'openai-codex'
+        ids = ['expired', 'disabled', 'denied', 'offline', 'throttled', 'valid']
+        auth.write_credential_pool(provider, [
+            dict(id=k, source='manual', auth_type='oauth', base_url='https://chatgpt.com/backend-api/codex',
+                 access_token='fixture-' + k) for k in ids] + [
+            dict(id='custom', auth_type='oauth', access_token='fixture-private', base_url='https://custom.example'),
+            dict(id='dead', auth_type='oauth', access_token='fixture-dead', last_status='dead')])
+        before = auth.read_credential_pool(provider)
+        def error(status, code):
+            req = httpx.Request('GET', 'https://example.test/PRIVATE')
+            response = httpx.Response(status, request=req, json={'error': {'code': code, 'message': 'PRIVATE'}})
+            return httpx.HTTPStatusError('PRIVATE', request=req, response=response)
+        good = {'rate_limit': {'primary_window': {'used_percent': 12}}}
+        results = [error(401, 'invalid_token'), error(403, 'account_suspended'), error(403, 'forbidden'),
+                   httpx.ReadTimeout('PRIVATE'), error(429, 'throttled'), good]
+        pool = self.api.account_pool
+        def read():
+            accounts = pool.inventory(self.home, [], None)['accounts']
+            self.assertNotIn('PRIVATE', json.dumps(accounts))
+            self.assertNotIn('fixture-', json.dumps(accounts))
+            return {r['id']: r for r in accounts if r['provider'] == provider}
+        with (patch.object(pool.ClaudeLogins, 'detached', return_value=None),
+              patch.object(threading.Thread, 'start', lambda thread: thread.run()),
+              patch('agent.account_usage._get_json', side_effect=results) as fetch,
+              patch('agent.account_usage.resolve_codex_runtime_credentials') as resolve,
+              patch.dict(cache._last_try, clear=True)):
+            read()
+            rows = read()
+            self.assertEqual(fetch.call_count, len(ids))
+            resolve.assert_not_called()
+            self.assertEqual([rows[k]['status'] for k in ids],
+                             ['Sign-in required', 'Suspended', 'Error', 'Error', 'Unknown', 'Available'])
+            self.assertIn('throttled', rows['throttled']['health_detail'])
+            self.assertEqual([k for k, r in rows.items() if r['in_rotation']], ['valid'])
+            self.assertEqual(rows['custom']['status'], 'Unknown')
+            cache._last_try.clear()
+            fetch.side_effect = None
+            fetch.return_value = good
+            read()
+            recovered = read()
+            self.assertEqual(recovered['expired']['status'], 'Available')
+            self.assertEqual(recovered['throttled']['status'], 'Unknown')
+            self.assertEqual(fetch.call_count, 2 * len(ids) - 1)  # Honor native Retry-After.
+        self.assertEqual(auth.read_credential_pool(provider), before)
+
+    def test_current_usage_denials_are_not_headroom_or_a_change_to_native_policy(self):
+        from datetime import datetime, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.credential_pool import PooledCredential
+        provider = 'openai-codex'
+        entry = PooledCredential(provider, 'only', 'Only', 'oauth', 0, 'manual', 'fixture-key')
+        auth.write_credential_pool(provider, [entry.to_dict()])
+        pool = self.api.account_pool
+        cases: list[tuple[dict, str]] = [({'unavailable_reason': 'PRIVATE'}, 'Error'),
+                 ({'raw': {'rate_limit': {'allowed': False, 'limit_reached': True}}}, 'Rate-Limited'),
+                 ({'raw': {'rate_limit': {'allowed': False}}}, 'Error'),
+                 ({'raw': {'error': {'code': 'account_deactivated', 'message': 'PRIVATE'}}}, 'Suspended')]
+        for fields, status in cases:
+            snap = AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+                AccountUsageWindow('Session', 10, None),), **fields)
+            with (self.subTest(status=status), patch.object(pool, '_refresh_inventory'),
+                  patch('agent.account_usage_cache.cached_account_usage', return_value=snap)):
+                res = self.client.get('/account-pool')
+                self.assertNotIn('PRIVATE', res.text)
+                row = res.json()['accounts'][0]
+                self.assertEqual(row['status'], status)
+                self.assertFalse(row['in_rotation'])
+                self.assertTrue(pool._usable(entry, time.time(), set()))
+                self.assertEqual(pool.rank_available([entry], 'model'), [entry])
+
+    def test_inventory_falls_back_to_native_refresh_without_diagnostic_hooks(self):
+        from agent import account_usage_cache as cache
+        provider = 'openai-codex'
+        auth.write_credential_pool(provider, [dict(id='seat', auth_type='oauth', access_token='fixture-key')])
+        with (patch.object(cache, '_refresh_claimed', None),
+              patch.object(cache, 'refresh_account_usage_entries_async') as native,
+              patch.object(self.api.account_pool.ClaudeLogins, 'detached', return_value=None)):
+            row = self.api.account_pool.inventory(self.home, [], None)['accounts'][0]
+        self.assertEqual(row['status'], 'Unknown')
+        native.assert_called_once()
+
     def test_unmeasured_account_config_uses_native_priority_not_alphabetical_id(self):
         provider = 'test-provider'
         auth.write_credential_pool(provider, [
@@ -560,7 +722,7 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(set(active()), {'live-model', 'other-model'})
         self.assertEqual(active()['live-model']['id'], 'single')
         self.assertTrue(active()['live-model']['inferred'])
-        self.assertEqual(inventory()['single']['status'], 'Active')
+        self.assertEqual(inventory()['single']['status'], 'Unknown')
         self.assertEqual([b['model'] for b in inventory()['single']['bots']], ['live-model', 'other-model'])
         save_pool(['single', 'another'])
         self.assertIsNone(active()['live-model']['id'])
@@ -603,7 +765,7 @@ class PoolApiTests(unittest.TestCase):
             return [entry] if Path(get_hermes_home()).resolve() == worker.resolve() else []
         previous = auth.read_credential_pool('anthropic')
         with (patch('agent.allowance.anthropic.anthropic_usage_rows', side_effect=snapshot),
-              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh):
+              patch.object(self.api.account_pool, '_refresh_inventory') as refresh):
             res = self.client.get('/account-pool')
             self.assertNotIn('synthetic-claude', res.text)
             row = res.json()['accounts'][0]
@@ -654,7 +816,7 @@ class PoolApiTests(unittest.TestCase):
               patch('agent.allowance.anthropic.anthropic_usage_token', return_value='fixture-login') as preview,
               patch('agent.credential_sources.adopt_claude_code_login_enabled', return_value=True) as adopt,
               patch('hermes_cli.auth.is_source_suppressed', return_value=False) as suppressed,
-              patch('agent.account_usage_cache.refresh_account_usage_entries_async')):
+              patch.object(self.api.account_pool, '_refresh_inventory')):
             live = assignments()
             self.assertEqual(live['live']['id'], 'claude-code-borrowed')
             self.assertTrue(live['live']['inferred'])
@@ -690,7 +852,7 @@ class PoolApiTests(unittest.TestCase):
               patch('agent.anthropic_credentials.read_claude_code_credentials', return_value={'accessToken': 'fixture-native'}),
               patch('agent.credential_sources.adopt_claude_code_login_enabled', return_value=True) as adopt,
               patch('hermes_cli.auth.is_source_suppressed', return_value=False) as suppressed,
-              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh,
+              patch.object(self.api.account_pool, '_refresh_inventory') as refresh,
               patch('agent.account_usage_cache.cached_account_usage', return_value=AccountUsageSnapshot('anthropic', 'test', now, windows=windows))):
             res = self.client.get('/account-pool')
             self.assertNotIn('fixture-native', res.text)
@@ -732,16 +894,16 @@ class PoolApiTests(unittest.TestCase):
                 return []
             return [PooledCredential('anthropic', profile, 'Claude Code', 'oauth', 0, 'claude_code', 'fixture-reference')]
         with (patch('agent.allowance.anthropic.anthropic_usage_rows', side_effect=detached),
-              patch('agent.account_usage_cache.refresh_account_usage_entries_async') as refresh):
+              patch.object(self.api.account_pool, '_refresh_inventory') as refresh):
             response = self.client.get('/account-pool')
             self.assertEqual(len(response.json()['accounts']), 1)
             row = response.json()['accounts'][0]
-            self.assertEqual(row['status'], 'Active')
+            self.assertEqual(row['status'], 'Unknown')
             self.assertTrue(row['read_only'])
             renamed = self.client.post('/account-pool/alias', json={'provider': 'anthropic', 'id': row['id'], 'alias': 'Studio'})
             self.assertEqual(renamed.status_code, 200)
             self.assertEqual(self.client.get('/account-pool').json()['accounts'][0]['alias'], 'Studio')
-            self.assertTrue(row['in_rotation'])
+            self.assertFalse(row['in_rotation'])
             self.assertEqual({b['name'] for b in row['bots']}, {'worker', 'second'})
             self.assertEqual({r['id'] for r in self.client.get('/activity').json()['assignments']}, {row['id']})
             self.assertEqual(len(refresh.call_args.args[0]), 1)
@@ -831,7 +993,7 @@ class PoolApiTests(unittest.TestCase):
                 rows = self.client.get('/account-pool').json()['accounts']
                 row = next(r for r in rows if r['id'] == 'one')
                 self.assertEqual(row['status'] == 'Parked', park)
-                self.assertEqual(row['in_rotation'], not park)
+                self.assertFalse(row['in_rotation'])  # Unparking does not verify usage.
 
     def test_running_turn_is_joined_by_exact_pool_entry_id_and_model(self):
         import json
@@ -851,8 +1013,10 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.assertNotIn('fixture-secret', res.text)
         first, second = res.json()['accounts']
-        self.assertEqual(first['status'], 'Available')
-        self.assertEqual(second['status'], 'Active')
+        self.assertEqual(first['status'], 'Unknown')
+        self.assertEqual(second['status'], 'Unknown')
+        self.assertFalse(second['in_rotation'])
+        self.assertEqual(first['bots'], [])
         self.assertEqual(second['bots'], [{'name': 'default', 'model': 'live-model'}])
 
     def _install_companion(self, version=None):

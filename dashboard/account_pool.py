@@ -279,32 +279,41 @@ def live_assignments(root, homes, turns, now, claude=None):
     return assigned
 
 
-def _quota_for_entry(entry, now, requests, *, model=None):
+def _usage_snapshot(entry, requests):
     from agent.account_usage_cache import _identity_id_for, cached_account_usage, snapshot_is_stale
 
-    if entry.provider not in USAGE_PROVIDERS or entry.auth_type != 'oauth' or not entry.runtime_api_key:
-        return None, None, None, False
+    if entry.provider not in USAGE_PROVIDERS or entry.auth_type != 'oauth' or not entry.runtime_api_key.strip():
+        return None, None
     # Never send a stored token to an arbitrary custom endpoint from this page.
     url = entry.runtime_base_url
     if entry.provider == 'anthropic' and url and url.rstrip('/') not in ('https://api.anthropic.com', 'https://api.anthropic.com/v1'):
-        return None, None, None, False
+        return None, None
     if entry.provider == 'openai-codex' and url:
         try:
             parts = urlsplit(url)
             if (parts.netloc not in ('chatgpt.com', 'chat.openai.com') or parts.scheme != 'https'
                     or parts.path.rstrip('/') not in ('/backend-api', '/backend-api/codex') or parts.query or parts.fragment):
-                return None, None, None, False
+                return None, None
         except ValueError:
-            return None, None, None, False
+            return None, None
     identity = _identity_id_for(entry.provider, entry)
+    request = {'provider': entry.provider, 'identity_id': identity, 'base_url': url, 'api_key': entry.runtime_api_key}
     if entry.last_status != 'dead':
-        requests.append({'provider': entry.provider, 'identity_id': identity, 'base_url': url,
-                         'api_key': entry.runtime_api_key})
+        requests.append(request)
     snap = cached_account_usage(entry.provider, identity_id=identity, base_url=url)
     # Some Hermes versions also keep the per-account slot without an endpoint key.
     if snap is None and url:
         snap = cached_account_usage(entry.provider, identity_id=identity)
-    if snap is None or snapshot_is_stale(snap):
+    return (None if snapshot_is_stale(snap) else snap), request
+
+
+def _quota_for_entry(entry, now, requests, *, model=None):
+    snapshot, _ = _usage_snapshot(entry, requests)
+    return _quotas(entry, snapshot, now, model)
+
+
+def _quotas(entry, snap, now, model=None):
+    if snap is None:
         return None, None, None, False
     windows = {w.label: quota(w, now) for w in snap.windows if w.scope == 'account'}
     weekly = windows.get('Weekly') or windows.get('Current week')
@@ -627,6 +636,166 @@ class ClaudeLogins:
         return entry
 
 
+_SIGN_IN = ('Sign-in required', 'Sign in again to verify this login.')
+_SUSPENDED = ('Suspended', 'The provider reports a suspended or disabled account. Contact support.')
+_UNKNOWN = ('Unknown', 'No current account usage data.')
+_USAGE_ERROR = ('Error', 'The usage check failed. Try again later.')
+
+
+def _diagnosis(code, *signals):
+    """Recognize explicit provider signals only; never return free text from a failure."""
+    hints = [s[:1024].lower().replace('_', ' ').replace('-', ' ') for s in signals if isinstance(s, str)]
+    if any(s in ('suspended', 'banned', 'deactivated') or re.search(
+            r'\b(?:account|user|organization|workspace) (?:has been |is |was )?'
+            r'(?:suspended|deactivated|disabled|banned)\b', s) for s in hints):
+        return _SUSPENDED
+    if str(code) == '401' or any(s in ('auth', 'unauthorized') or re.search(
+            r'\b(?:invalid (?:grant|token)|token (?:invalidated|revoked|expired)|refresh token reused|'
+            r'authentication error|unauthorized client|login required)\b', s) for s in hints):
+        return _SIGN_IN
+    if str(code) == '403':
+        return 'Error', 'The provider denied access. Check account permissions.'
+    return None
+
+
+# Hermes' batch helper records that a refresh failed, not why. Use the same
+# automatic read-only fetch, claim, backoff and failure clock on dashboard
+# refreshes, with on_error to retain only a fixed diagnosis for that attempt.
+_usage_faults = {}
+
+
+def _fetch_diagnosis(exc):
+    response = getattr(exc, 'response', None)
+    status = getattr(response, 'status_code', None)
+    try:
+        payload = response.json() if response is not None else None
+    except (ValueError, RuntimeError, AttributeError):
+        payload = None
+    return _payload_diagnosis(status, payload)
+
+
+def _payload_diagnosis(status, payload, reason=None):
+    signals = [reason]
+    if isinstance(payload, dict):
+        for part in (payload, payload.get('error'), payload.get('detail')):
+            if isinstance(part, dict):
+                signals.extend(part.get(k) for k in ('code', 'type', 'message'))
+            elif isinstance(part, str):
+                signals.append(part)
+    return _diagnosis(status, *signals) or _USAGE_ERROR
+
+
+def _diagnostics_supported(cache):
+    hooks = ('_key', '_claim_refresh', '_refresh_claimed', '_release_refresh')
+    state = ('_lock', '_failed', '_rate_limited_until', 'SNAPSHOT_STALE_AFTER_S')
+    return all(callable(getattr(cache, k, None)) for k in hooks) and all(hasattr(cache, k) for k in state)
+
+
+def _refresh_inventory(requests):
+    from agent import account_usage_cache as cache
+
+    if not _diagnostics_supported(cache):
+        cache.refresh_account_usage_entries_async(requests)
+        return
+    due = []
+    for request in requests:
+        key = cache._key(request['provider'], request['identity_id'], request['base_url'])
+        if cache._claim_refresh(key, time.monotonic()):
+            due.append((key, request))
+    if not due:
+        return
+
+    def refresh():
+        try:
+            for key, request in due:
+                faults = []
+                try:
+                    cache._refresh_claimed(request['provider'], key, base_url=request['base_url'],
+                                           api_key=request['api_key'], identity_id=request['identity_id'],
+                                           read_only=True, on_error=lambda exc: faults.append(_fetch_diagnosis(exc)))
+                except Exception:
+                    faults.append(_USAGE_ERROR)
+                with cache._lock:
+                    _usage_faults.pop(key, None)
+                    if faults and key in cache._failed:
+                        if len(_usage_faults) >= 512:
+                            _usage_faults.pop(next(iter(_usage_faults)))
+                        _usage_faults[key] = (cache._failed[key], faults[0])
+        finally:
+            for key, _ in due:
+                cache._release_refresh(key)
+
+    try:
+        threading.Thread(target=copy_context().run, args=(refresh,), daemon=True, name='agent-model-usage').start()
+    except RuntimeError:
+        for key, _ in due:
+            cache._release_refresh(key)
+
+
+def _usage_failure(request, snap):
+    if request is None:
+        return None
+    if snap is not None:
+        raw = snap.raw if isinstance(snap.raw, dict) else {}
+        if snap.unavailable_reason or raw.get('error'):
+            return _payload_diagnosis(None, raw, snap.unavailable_reason)
+        limit = raw.get('rate_limit')
+        if isinstance(limit, dict):
+            if limit.get('limit_reached') is True:
+                return 'Rate-Limited', None
+            if limit.get('allowed') is False:
+                return 'Error', 'The provider reports that usage is not allowed.'
+    from agent import account_usage_cache as cache
+
+    if not _diagnostics_supported(cache):
+        return None
+    key = cache._key(request['provider'], request['identity_id'], request['base_url'])
+    with cache._lock:
+        failed = cache._failed.get(key)
+        if failed is None:
+            return None
+        if cache._rate_limited_until.get(key, 0) > time.monotonic():
+            return 'Unknown', 'Usage checks are throttled. Account quota is unverified.'
+        stamp, diagnosis = _usage_faults.get(key, (None, None))
+        if time.monotonic() - failed <= cache.SNAPSHOT_STALE_AFTER_S:
+            return diagnosis if failed == stamp else _UNKNOWN
+    return _UNKNOWN
+
+
+def _account_health(entry, parked, until, now, quota_limit, measured, bots, failure):
+    """Display only: neither native selection nor the last-account guard depends on a usage check."""
+    if parked or entry.last_error_reason == 'parked':
+        return 'Parked', None
+    code = entry.last_error_code
+    # A successful turn can clear the error fields but retain the old rate-limit
+    # classifier in extra. Current usage and active cooldowns still take precedence.
+    reason = entry.extra.get('failure_reason')
+    if entry.last_status == 'ok' and reason == 'rate_limit':
+        reason = None
+    signals = (entry.last_error_reason, entry.last_error_message, reason)
+    diagnosis = _diagnosis(code, *signals)
+    if _SUSPENDED in (diagnosis, failure) or entry.last_status == 'suspended':
+        return _SUSPENDED
+    if entry.last_status == 'dead' or not entry.runtime_api_key.strip() or _SIGN_IN in (diagnosis, failure):
+        return _SIGN_IN if entry.auth_type == 'oauth' else ('Error', 'Check the API key or credential source.')
+    if diagnosis:
+        return diagnosis
+    cooling = until is not None and until > now
+    if cooling or (until is None and entry.last_status == 'exhausted'):
+        if code is None or str(code) == '429':
+            return 'Rate-Limited', None
+        return 'Error', 'Hermes has temporarily disabled this credential.'
+    if entry.last_status != 'exhausted' and (entry.last_status not in (None, '', 'ok') or code or any(signals)):
+        return 'Error', 'Hermes reported an account error.'
+    if quota_limit:
+        return 'Rate-Limited', None
+    if failure:
+        return failure
+    if not measured:
+        return _UNKNOWN
+    return ('Active' if bots else 'Available'), None
+
+
 def inventory(root, live, api, block=None, *, homes=(), claude=None):
     from agent.credential_pool import PooledCredential, _exhausted_until
     from hermes_cli.auth import read_credential_pool
@@ -665,19 +834,17 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 entry = detached if borrowed else PooledCredential.from_dict(provider, raw)
                 try:
                     entry = claude.hydrate(entry, raw, homes or (root,))
-                    weekly, session, fetched, quota_limit = _quota_for_entry(entry, now, requests)
-                except (ImportError, ValueError, TypeError, OSError):
+                    snap, request = _usage_snapshot(entry, requests)
+                    failure = _usage_failure(request, snap)
+                    weekly, session, fetched, quota_limit = _quotas(entry, snap if not failure else None, now)
+                except (ImportError, ValueError, TypeError, OSError, RuntimeError, AttributeError):
                     weekly, session, fetched, quota_limit = None, None, None, False
+                    failure = _USAGE_ERROR
                 key = (provider, entry.id)
                 bots = active.get(key, [])
                 until = _exhausted_until(entry)
-                dead = entry.last_status == 'dead'
-                if key in parked or entry.last_error_reason == 'parked':
-                    status, reason = 'Parked', None
-                elif dead or quota_limit or (until is not None and until > now):
-                    status, reason = 'Rate-Limited', 'Sign-in required' if dead else None
-                else:
-                    status, reason = ('Active' if bots else 'Available'), None
+                status, reason = _account_health(entry, key in parked, until, now, quota_limit,
+                                                 weekly or session, bots, failure)
                 label = str(entry.label or entry.id)
                 # Tracker labels are not unique IDs. Suppress both totals on a
                 # collision instead of charging the same calls to two accounts.
@@ -692,14 +859,14 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 rows.append({'id': entry.id, 'provider': provider, 'label': label[:128], '_priority': entry.priority,
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
                              'read_only': borrowed,
-                             'in_rotation': status in ('Available', 'Active') and bool((entry.runtime_api_key or '').strip()),
-                             'status': status, 'reason': reason, 'weekly': weekly, 'session': session,
+                             'in_rotation': status in ('Available', 'Active'),
+                             'status': status, 'reason': reason, 'health_detail': reason,
+                             'weekly': weekly, 'session': session,
                              'cooldown_until': until if status == 'Rate-Limited' and until and until > now else None,
                              'usage_at': fetched, 'bots': bots, 'tokens': usage})
                 matched[tracker_key] = rows[-1]
         if requests:
-            from agent.account_usage_cache import refresh_account_usage_entries_async
-            refresh_account_usage_entries_async(requests)
+            _refresh_inventory(requests)
         if api is not None:
             try:
                 rotation = 'scheduled' if api._timer().get('active') else 'native'

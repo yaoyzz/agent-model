@@ -125,6 +125,7 @@ function makeBackend() {
       rules = body.order.map(id => byId.get(id)).filter(Boolean).concat(rules.filter(r => !body.order.includes(r.id)))
       return { state: state(), applied: [] }
     }
+    if (path.startsWith('/agent?') || path === '/agent') return backend.agent(path, body)
     if (path === '/agent-model') return { bots: backend.agentModel() }
     if (path === '/agent-model/enable') return backend.enableAgentModel(body)
     throw new Error('404: {"detail":"no route ' + path + '"}')
@@ -162,7 +163,7 @@ function fire(el, type, init = {}) {
 }
 
 function setValue(el, value) {
-  const proto = el.tagName === 'SELECT' ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype
+  const proto = Object.getPrototypeOf(el)
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value)
   fire(el, el.tagName === 'SELECT' ? 'change' : 'input')
 }
@@ -583,6 +584,96 @@ async function mount(t, backend, { usage = false } = {}) {
   return container
 }
 
+test('rule rename sends no stale routes and changing Opus to Sonnet needs confirmation', async t => {
+  const backend = makeBackend()
+  backend.snapshot = state => ({ ...state, rules: state.rules.map(r => ({ ...r, updated_at: 123 })) })
+  const page = await mount(t, backend)
+  const edit = name => act(async () => card(page, name).querySelector('[title="Edit rule"]').click())
+  const button = label => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === label)
+  const patches = () => backend.calls.filter(c => c.method === 'PATCH')
+  await edit('Smart')
+  await act(async () => setValue(page.querySelector('.bm-modal input'), 'Research'))
+  await act(async () => button('Save rule').click())
+  assert.deepEqual(patches()[0].body, { name: 'Research', expected_updated_at: 123 })
+  await edit('Research')
+  await act(async () => setValue(page.querySelector('[aria-label="Model"]'), 'claude-sonnet-5-5'))
+  await act(async () => button('Save rule').click())
+  assert.equal(patches().length, 1)
+  assert.match(page.querySelector('.bm-modal').textContent, /claude-opus-5-5.*claude-sonnet-5-5/)
+  await act(async () => button('Confirm model change').click())
+  assert.equal(patches()[1].body.primary.model, 'claude-sonnet-5-5')
+  assert.equal(patches()[1].body.expected_updated_at, 123)
+})
+
+test('right click edits the selected agent without moving it or opening chat', async t => {
+  const backend = makeBackend()
+  let profile = { bot: 'alpha', revision: 'r7', name: 'Alpha Bot', description: 'Research', soul: 'Original',
+    skills: [{ name: 'pdf', enabled: true }, { name: 'maps', enabled: false }] }
+  backend.agent = (path, body) => {
+    if (path === '/agent?bot=alpha') return profile
+    assert.equal(path, '/agent')
+    return (profile = body)
+  }
+  backend.snapshot = s => ({ ...s, bots: s.bots.map(b => b.name === 'alpha' ? { ...b, display_name: profile.name } : b) })
+  const page = await mount(t, backend)
+  const field = label => page.querySelector(`.bm-modal [aria-label="${label}"]`)
+  const click = async text => act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === text).click())
+  assert.equal(backend.calls.some(c => c.path.startsWith('/agent?')), false)
+  await act(async () => assert.ok(fire(chip(page, 'Alpha Bot'), 'contextmenu').defaultPrevented))
+  assert.equal(field('Display name').value, 'Alpha Bot')
+  await act(async () => { setValue(field('Display name'), 'Scout'); setValue(field('Description'), 'Find sources') })
+  await click('SOUL.md')
+  assert.equal(field('SOUL.md').value, 'Original')
+  await act(async () => setValue(field('SOUL.md'), 'Be precise.'))
+  await click('Skills')
+  assert.equal(field('pdf').checked, true)
+  await act(async () => field('maps').click())
+  await click('Save agent')
+  assert.deepEqual(backend.calls.find(c => c.path === '/agent' && c.method === 'POST').body, {
+    bot: 'alpha', revision: 'r7', name: 'Scout', description: 'Find sources', soul: 'Be precise.',
+    skills: [{ name: 'pdf', enabled: true }, { name: 'maps', enabled: true }] })
+  assert.ok(chip(page, 'Scout'))
+  await act(async () => fire(chip(page, 'Scout'), 'keydown', { shiftKey: true, key: 'F10' }))
+  await click('Cancel')
+  assert.equal(backend.calls.filter(c => c.method !== 'GET' || c.path.startsWith('/latest-chat')).length, 1)
+})
+
+test('Fast shortcut on a compatible model opens the shared tier selector, not a model replacement', async t => {
+  const backend = makeBackend()
+  const page = await mount(t, backend)
+  await act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
+  await waitFor(() => page.querySelector('.bm-fast-supported'), 'fast on Opus')
+  const route = page.querySelector('.bm-route-item--default')
+  const speed = page.querySelector('.bm-speed-select')
+  await act(async () => route.querySelector('.bm-fast-supported').click())
+  assert.equal(speed.getAttribute('aria-expanded'), 'true')
+  await closeMenu(speed)
+  await choose(speed, 'fast')
+  assert.match(route.querySelector('.bm-fast-supported').textContent, /Fast: On/)
+  assert.equal(route.querySelector('[aria-label="Model"]').value, OPUS.model)
+  assert.ok(!page.querySelector('.bm-fb .bm-fast-supported'))
+  assert.equal(backend.calls.filter(c => c.method !== 'GET').length, 0)
+})
+
+test('protected skills stay enabled and rejected saves retain the draft', async t => {
+  const backend = makeBackend()
+  backend.agent = (path, body) => {
+    if (body) throw new Error('Agent changed. Reload before saving.')
+    return { bot: 'alpha', revision: 'r7', name: 'Alpha Bot', description: '', soul: '',
+      skills: [{ name: 'core', enabled: true, essential: true }] }
+  }
+  const page = await mount(t, backend)
+  await act(async () => fire(chip(page, 'Alpha Bot'), 'contextmenu'))
+  const click = text => act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === text).click())
+  await act(async () => setValue(page.querySelector('[aria-label="Display name"]'), 'Scout'))
+  await click('Skills')
+  assert.ok(page.querySelector('[aria-label="core"]').disabled)
+  await click('Save agent')
+  assert.match(page.querySelector('.bm-modal [role="alert"]').textContent, /Agent changed/)
+  await click('Profile')
+  assert.equal(page.querySelector('[aria-label="Display name"]').value, 'Scout')
+})
+
 test('Agent Config starts with a thin Unassigned rail and independently collapsible rules', async t => {
   const page = await mount(t, makeBackend())
   assert.equal(page.querySelector('h1').textContent, 'Agent Config')
@@ -715,7 +806,7 @@ test('account assignments follow the same poll as running agents, even without t
   })
   const live = { name: 'alpha', provider: 'anthropic', model: 'actual-model', id: 'a', inferred: true }
   backend.activity = () => ({ running: ['alpha'], current: { alpha: live }, assignments: [live] })
-  backend.accounts = () => ({ accounts: [{ provider: 'anthropic', id: 'a', label: 'Work', status: 'Available', bots: [] }] })
+  backend.accounts = () => ({ accounts: [{ provider: 'anthropic', id: 'a', label: 'Work', status: 'Available', session: { remaining: 55 }, bots: [] }] })
   const page = await mount(t, backend)
   const pool = page.querySelector('.bm-pool')
   const row = pool.querySelector('.bm-pool-row')
@@ -742,7 +833,7 @@ test('an identified login ahead of inventory gets one immediate refresh per miss
     return timer(fn, ms)
   })
   t.mock.getter(document, 'hidden', () => false)
-  const account = { id: 'new', provider: 'openai-codex', label: 'New seat', status: 'Available' }
+  const account = { id: 'new', provider: 'openai-codex', label: 'New seat', status: 'Available', weekly: { remaining: 73 } }
   let reads = 0
   backend.accounts = () => ({ accounts: ++reads === 1 ? [] : [account] })
   backend.activity = () => ({ running: [], assignments: [] })
@@ -761,10 +852,24 @@ test('an identified login ahead of inventory gets one immediate refresh per miss
   assert.match(pool.textContent, /Account unconfirmed.*Alpha Bot/s)
 })
 
+test('missing quota and known issues never get an Available badge, including older backends', async t => {
+  const backend = makeBackend()
+  backend.activity = () => ({ running: ['alpha'], assignments: [{ provider: 'anthropic', id: 'a', name: 'alpha', model: OPUS.model }] })
+  backend.accounts = () => ({ accounts: [
+    { id: 'a', provider: 'anthropic', label: 'Team', status: 'Re-login required', health_detail: 'Sign in again.' },
+    { id: 'b', provider: 'openai-codex', label: 'Unknown', status: 'Available', session: null, weekly: null, in_rotation: true },
+    { id: 'c', provider: 'openai-codex', label: 'Held', status: 'Suspended', in_rotation: false }
+  ] })
+  const page = await mount(t, backend)
+  assert.deepEqual([...page.querySelectorAll('.bm-pool-status')].map(s => s.textContent), ['Re-login required', 'Usage unknown', 'Suspended'])
+  assert.match(page.querySelector('.bm-pool').textContent, /Sign in again\./)
+  assert.match(page.querySelector('.bm-pool h2').textContent, /0\/3/)
+})
+
 test('rotation counts all logins, including hidden ones, but excludes holds and limits', async t => {
   const backend = makeBackend()
   backend.accounts = () => ({ management: true, accounts: ['Available', 'Active', 'Parked', 'Rate-Limited', 'Available'].map((status, i) =>
-    ({ id: String(i), label: 'Seat ' + i, status, provider: 'anthropic', bots: [], in_rotation: i < 2 })) })
+    ({ id: String(i), label: 'Seat ' + i, status, provider: 'anthropic', bots: [], session: { remaining: 60 }, in_rotation: i < 2 })) })
   const page = await mount(t, backend)
   const header = page.querySelector('.bm-pool h2')
   assert.match(header.textContent, /Account Config \(2\/5\)/)

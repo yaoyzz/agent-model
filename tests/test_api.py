@@ -128,6 +128,22 @@ class ApiTests(unittest.TestCase):
         with patch('agent.models_dev.get_model_capabilities', return_value=SimpleNamespace(supports_reasoning=False)):
             self.assertEqual(check('plain-chat-model')['efforts'], [])
 
+    def test_stale_editor_cannot_restore_sonnet_over_opus(self):
+        sonnet = {'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}
+        opus = {'provider': 'anthropic', 'model': 'claude-opus-5-5'}
+        self.client.post(self.url('/rules'), json={'name': 'Team', 'primary': sonnet})
+        rule = self.client.get(self.url('/state')).json()['rules'][0]
+        old = self.client.post(self.url('/assign'), json={'bot': 'alpha', 'rule_id': rule['id']}).json()['state']['rules'][0]
+        route = self.url('/rules/' + rule['id'])
+        with patch.object(self.api.core, '_now', return_value=old['updated_at'] + 1):
+            changed = self.client.patch(route, json={'primary': opus, 'expected_updated_at': old['updated_at']})
+        self.assertEqual(changed.status_code, 200)
+        stale = self.client.patch(route, json={'name': 'New title', 'primary': sonnet,
+                                               'expected_updated_at': old['updated_at']})
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.raw('alpha')['model']['default'], opus['model'])
+        self.assertEqual(self.client.get(self.url('/state')).json()['rules'][0]['primary'], opus)
+
     def test_fast_mode_is_opt_in_for_the_whole_rule(self):
         primary = {'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}
         fallback = {'provider': 'anthropic', 'model': 'claude-opus-5-5', 'reasoning_effort': 'high'}
