@@ -762,15 +762,16 @@ def _usage_failure(request, snap):
     return _UNKNOWN
 
 
-def _account_health(entry, parked, until, now, quota_limit, measured, bots, failure):
-    """Display only: neither native selection nor the last-account guard depends on a usage check."""
+def _account_health(entry, parked, until, now, quota_limit, measured, bots, failure, *, for_delete=False):
+    """Project health without altering native selection. Deletion uses the stricter backup check."""
     if parked or entry.last_error_reason == 'parked':
         return 'Parked', None
     code = entry.last_error_code
-    # A successful turn can clear the error fields but retain the old rate-limit
-    # classifier in extra. Current usage and active cooldowns still take precedence.
+    # Hermes can retain the previous quota classification after marking a login OK.
+    # account_limit() maps spent usage windows to 'billing' for rotation. Ignore
+    # that tag for display only; never relax the last-login deletion guard.
     reason = entry.extra.get('failure_reason')
-    if entry.last_status == 'ok' and reason == 'rate_limit':
+    if entry.last_status == 'ok' and (reason == 'rate_limit' or (reason == 'billing' and not for_delete)):
         reason = None
     signals = (entry.last_error_reason, entry.last_error_message, reason)
     diagnosis = _diagnosis(code, *signals)
@@ -781,12 +782,21 @@ def _account_health(entry, parked, until, now, quota_limit, measured, bots, fail
     if diagnosis:
         return diagnosis
     cooling = until is not None and until > now
-    if cooling or (until is None and entry.last_status == 'exhausted'):
-        if code is None or str(code) == '429':
-            return 'Rate-Limited', None
-        return 'Error', 'Hermes has temporarily disabled this credential.'
-    if entry.last_status != 'exhausted' and (entry.last_status not in (None, '', 'ok') or code or any(signals)):
-        return 'Error', 'Hermes reported an account error.'
+    paused = cooling or (until is None and entry.last_status == 'exhausted')
+    if paused and (code is None or str(code) == '429'):
+        return 'Rate-Limited', None
+    if paused or (entry.last_status != 'exhausted' and (
+            entry.last_status not in (None, '', 'ok') or code or any(signals))):
+        # Only disclose a validated HTTP status, never provider text or arbitrary codes.
+        if re.fullmatch(r'[45][0-9]{2}', str(code)):
+            if str(code).startswith('5'):
+                return 'Error', f'Hermes recorded HTTP {code} (server error). Retry later.'
+            if str(code) == '402':
+                return 'Error', 'Hermes recorded HTTP 402. Check plan limits and billing.'
+            return 'Error', f'Hermes recorded HTTP {code}. Check the failed request.'
+        if reason == 'billing':
+            return 'Error', 'Hermes recorded a quota or billing issue. Check plan limits.'
+        return 'Error', 'Hermes recorded a failure; cause unknown. Check the agent log.'
     if quota_limit:
         return 'Rate-Limited', None
     if failure:
@@ -949,7 +959,7 @@ def _backup_for_delete(entry, now, parked):
         return False
     snap, request = _usage_snapshot(entry, [])
     failure = _usage_failure(request, snap)
-    status, _ = _account_health(entry, False, None, now, False, False, [], failure)
+    status, _ = _account_health(entry, False, None, now, False, False, [], failure, for_delete=True)
     return status not in ('Sign-in required', 'Suspended', 'Rate-Limited', 'Error')
 
 

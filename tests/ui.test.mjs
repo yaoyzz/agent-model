@@ -1148,6 +1148,96 @@ test('deleting only the confirmed account refreshes the list', async t => {
   assert.equal(remove(), null)
 })
 
+test('Codex session drops mark only that login Active for 15 minutes, without guessing a bot', async t => {
+  const backend = makeBackend()
+  let now = 1800000000
+  t.mock.method(Date, 'now', () => now * 1000)
+  let poll, activityTick
+  const interval = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => {
+    if (ms === 5000) { activityTick = fn; return 5000 }
+    if (ms === 15000) { poll = fn; return 15000 }
+    return interval(fn, ms)
+  })
+  const live = { name: 'alpha', provider: 'openai-codex', id: null, model: 'actual-model', unconfirmed_reason: 'tracker_off' }
+  backend.activity = () => ({ running: ['alpha'], current: { alpha: live }, assignments: [live] })
+  const row = (id, provider = 'openai-codex') => ({ id, label: id, provider, status: 'Available', bots: [],
+    usage_at: now, session: { remaining: 70, reset_at: now + 7200 }, weekly: { remaining: 95 } })
+  const a = row('A'), b = row('B'), c = row('A', 'anthropic'), d = row('D', 'openai')
+  let accounts = [a, b, c, d]
+  backend.accounts = () => ({ accounts })
+  const page = await mount(t, backend)
+  const rows = () => [...page.querySelectorAll('.bm-pool-row')]
+  const badges = () => rows().map(el => el.querySelector('.bm-pool-status').textContent)
+  const refresh = async seconds => {
+    now += seconds
+    await act(async () => poll())
+  }
+  assert.deepEqual(badges(), Array(4).fill('Available'))
+  accounts = [b, a, c, d]
+  b.weekly.remaining--
+  a.session.reset_at-- // relative provider countdowns may drift by a second
+  for (const seat of [a, c, d]) { seat.session.remaining--; seat.usage_at += 120 }
+  await refresh(120)
+  assert.deepEqual(badges(), ['Available', 'Active', 'Available', 'Active'])
+  assert.match(rows()[1].textContent, /Session quota dropped.*15 min/)
+  assert.doesNotMatch(rows()[1].textContent, /Alpha Bot|actual-model/)
+  assert.match(page.querySelector('.bm-pool').textContent, /Account unconfirmed.*Alpha Bot/s)
+  live.id = 'A'
+  delete live.unconfirmed_reason
+  await act(async () => activityTick())
+  assert.match(rows()[1].textContent, /Alpha Bot.*actual-model/)
+  assert.doesNotMatch(rows()[1].textContent, /Session quota dropped/)
+  live.id = null
+  await act(async () => activityTick())
+  // Replaying cached readings and receiving an equal fresh one cannot renew the badge.
+  await refresh(500)
+  a.usage_at = now
+  await refresh(399)
+  assert.equal(badges()[1], 'Active')
+  await refresh(1)
+  assert.deepEqual(badges(), Array(4).fill('Available'))
+  assert.equal(backend.calls.filter(c => c.path === '/account-pool').length, 5)
+})
+
+test('Codex session evidence respects resets, timestamps, health and missing measurements', async t => {
+  const backend = makeBackend()
+  let now = 1800000000
+  t.mock.method(Date, 'now', () => now * 1000)
+  const seat = { id: 'seat', provider: 'openai-codex', label: 'Work', status: 'Available', usage_at: now,
+    session: { remaining: 80, reset_at: now + 3600 }, weekly: { remaining: 65 }, bots: [] }
+  backend.accounts = () => ({ accounts: [seat] })
+  const page = await mount(t, backend)
+  const check = async (remaining, status, offset = 0) => {
+    now += 120
+    seat.usage_at = now + offset
+    seat.session.remaining = remaining
+    await act(async () => page.querySelector('[aria-label="Refresh Account Config"]').click())
+    assert.equal(page.querySelector('.bm-pool-status').textContent, status)
+  }
+  await check(79, 'Available', -120) // duplicate fetch time
+  await check(78, 'Available', -600) // older fetch
+  await check(77, 'Available', 120) // future fetch
+  seat.session.reset_at += 7200
+  await check(65, 'Available')
+  await check(64, 'Active')
+  seat.status = 'Rate-Limited'
+  await check(0, 'Rate-Limited')
+  seat.status = 'Available'
+  await check(90, 'Available')
+  await check(89, 'Active')
+  seat.status = 'Sign-in required'
+  await check(88, 'Sign-in required')
+  seat.status = 'Available'
+  await check(88, 'Available') // rejected readings must not establish or extend activity
+  seat.session.reset_at = null
+  await check(87, 'Available')
+  seat.session.reset_at = now + 7200
+  await check(86, 'Available')
+  now += 901
+  await check(85, 'Available')
+})
+
 test('account pool polls without overlap and reflects a new backend ranking', async t => {
   const backend = makeBackend()
   let tick

@@ -1526,6 +1526,41 @@ function createAgentModelApp(env) {
   }
 
   const accountKey = row => row.provider + ':' + row.id
+  // Per app instance, across page mounts. Keep only the last session reading and
+  // drop time per login, not labels, tokens or a history of agent assignments.
+  const RECENT_SECONDS = 15 * 60
+  const sessionReadings = new Map()
+  function observeSessions(accounts) {
+    const now = Date.now() / 1000
+    const present = new Set(accounts.map(accountKey))
+    for (const [key, last] of sessionReadings) {
+      if (!present.has(key) || last.at <= now - RECENT_SECONDS) sessionReadings.delete(key)
+    }
+    return accounts.map(row => {
+      if (!['openai-codex', 'openai'].includes(row.provider) || !row.id) return row
+      const key = accountKey(row)
+      if (!['Active', 'Available'].includes(row.status) || row.in_rotation === false) {
+        sessionReadings.delete(key)
+        return row
+      }
+      const at = row.usage_at
+      const { remaining, reset_at: reset } = row.session || {}
+      if (!Number.isFinite(at) || at > now || at <= now - RECENT_SECONDS ||
+          !Number.isFinite(remaining) || remaining <= 0 || remaining > 100 ||
+          !Number.isFinite(reset) || reset <= now) return row
+      const prev = sessionReadings.get(key)
+      if (prev && at < prev.at) return row
+      let drop = prev?.drop
+      if (!prev || at > prev.at) {
+        // A reset starts a new baseline. Allow rounding of relative reset times.
+        if (!prev || Math.abs(prev.reset - reset) > 5 || remaining > prev.remaining) drop = null
+        else if (remaining < prev.remaining) drop = at
+        sessionReadings.set(key, { at, remaining, reset, drop })
+      }
+      return drop ? { ...row, sessionDropAt: drop } : row
+    })
+  }
+
 
   function RenameAccount({ row, onClose, onSave, busy, error }) {
     const [value, setValue] = useState(row.alias || '')
@@ -1570,7 +1605,10 @@ function createAgentModelApp(env) {
       if (!mounted.current || inflight.current || mutating.current) return inflight.current
       const task = Promise.resolve().then(() => request(POOL_PATH)).then(res => {
         if (!Array.isArray(res?.accounts)) throw new Error('Invalid account pool response')
-        if (mounted.current && !mutating.current) { setData(res); setError('') }
+        if (mounted.current && !mutating.current) {
+          setData({ ...res, accounts: observeSessions(res.accounts) })
+          setError('')
+        }
       }).catch(() => {
         if (mounted.current && !mutating.current) setError('Could not refresh the account pool.')
       }).finally(() => { if (inflight.current === task) inflight.current = null })
@@ -1677,7 +1715,10 @@ function createAgentModelApp(env) {
             const masked = hidden.has(key)
             if (masked && !reveal) return null
             const running = assignments == null ? row.bots || [] : active.get(key) || []
-            const status = verified(row) ? (running.length ? 'Active' : 'Available')
+            const now = Date.now() / 1000
+            const recent = !running.length && verified(row) && row.in_rotation !== false &&
+              row.sessionDropAt > now - RECENT_SECONDS && row.session?.reset_at > now
+            const status = verified(row) ? (running.length || recent ? 'Active' : 'Available')
               : ['Active', 'Available'].includes(row.status) ? 'Usage unknown' : row.status
             const detail = row.health_detail || row.reason || (row.cooldown_until && 'Retry after ' + resetText(row.cooldown_until))
             const name = row.alias || row.label
@@ -1696,7 +1737,10 @@ function createAgentModelApp(env) {
                 showUsage ? h(AccountTokens, { tokens: row.tokens }) : null,
                 detail ? h('small', { className: 'bm-muted bm-health-detail' }, detail) : null),
               h(AccountQuota, { quota: row.session }), h(AccountQuota, { weekly: true, quota: row.weekly }),
-              h('div', { className: 'bm-pool-bots' }, runningBots(running)),
+              h('div', { className: 'bm-pool-bots' }, recent
+                ? h('small', { className: 'bm-muted', title: 'Recent usage only. The agent and model are not confirmed.' },
+                  'Session quota dropped · last 15 min')
+                : runningBots(running)),
               h('div', { className: 'bm-pool-actions' },
                 row.read_only ? h('small', { className: 'bm-muted', title: parkNote }, 'External')
                   : h(Btn, { disabled: busy, title: parkNote || action, className: action === 'Park' ? 'bm-park' : 'bm-unpark',

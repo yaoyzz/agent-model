@@ -485,6 +485,35 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(check(False), 'Unknown')
         self.assertEqual(check(False, pool._SIGN_IN), 'Sign-in required')
 
+    def test_recovered_billing_marker_is_not_a_current_account_error(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from datetime import datetime, timezone
+        provider = 'openai-codex'
+        pool = self.api.account_pool
+        auth.write_credential_pool(provider, [dict(id='recovered', auth_type='oauth',
+            access_token='fixture', last_status='ok', failure_reason='billing', cooldown_kind='window',
+            model_cooldowns={'other': time.time() + 600}, model_cooldown_kinds={'other': 'entitlement'})])
+        before = auth.read_credential_pool(provider)
+        snap = AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+            AccountUsageWindow('Weekly', 15, None),))
+        def view(snapshot, failure=None):
+            with (patch('agent.account_usage_cache.cached_account_usage', return_value=snapshot),
+                  patch.object(pool, '_refresh_inventory'), patch.object(pool, '_usage_failure', return_value=failure)):
+                return next(r for r in self.client.get('/account-pool').json()['accounts'] if r['provider'] == provider)
+        row = view(snap)
+        self.assertEqual(row['status'], 'Available')
+        self.assertTrue(row['in_rotation'])
+        self.assertIsNone(row['health_detail'])
+        self.assertEqual(view(None)['status'], 'Unknown')
+        self.assertEqual(view(snap, pool._SIGN_IN)['status'], 'Sign-in required')
+        self.assertEqual(view(snap, ('Rate-Limited', None))['status'], 'Rate-Limited')
+        self.assertEqual(view(snap, pool._USAGE_ERROR)['health_detail'], pool._USAGE_ERROR[1])
+        from agent.credential_pool import PooledCredential
+        entry = PooledCredential.from_dict(provider, before[0])
+        with patch('agent.account_usage_cache.cached_account_usage', return_value=None):
+            self.assertFalse(pool._backup_for_delete(entry, time.time(), set()))
+        self.assertEqual(auth.read_credential_pool(provider), before)
+
     def test_pool_faults_override_cached_headroom_without_disclosing_errors(self):
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
         from datetime import datetime, timezone
@@ -498,6 +527,9 @@ class PoolApiTests(unittest.TestCase):
             'disabled': ('Suspended', dict(last_error_code=403, last_error_message='Your account has been suspended. PRIVATE')),
             'forbidden': ('Error', dict(last_error_code=403, last_status='exhausted')),
             'server': ('Error', dict(last_error_code=503, last_status='exhausted')),
+            'payment': ('Error', dict(last_error_code=402, last_status='exhausted')),
+            'ambiguous': ('Error', dict(failure_reason='billing')),
+            'bad_code': ('Error', dict(last_error_code='PRIVATE')),
             'failed': ('Error', dict(last_error_reason='PRIVATE')),
             'inconsistent': ('Error', dict(last_status='ok', last_error_code=500)),
             'auth': ('Sign-in required', dict(failure_reason='auth')),
@@ -520,6 +552,11 @@ class PoolApiTests(unittest.TestCase):
         rows = {r['id']: r for r in res.json()['accounts'] if r['provider'] == provider}
         self.assertEqual({key: r['status'] for key, r in rows.items()}, {key: v[0] for key, v in faults.items()})
         self.assertFalse(any(r['in_rotation'] for r in rows.values()))
+        self.assertIn('HTTP 503', rows['server']['health_detail'])
+        self.assertIn('HTTP 500', rows['inconsistent']['health_detail'])
+        self.assertIn('HTTP 402', rows['payment']['health_detail'])
+        self.assertIn('quota', rows['ambiguous']['health_detail'])
+        self.assertIn('cause unknown', rows['failed']['health_detail'])
         self.assertEqual(auth.read_credential_pool(provider), before)
 
     def test_read_only_usage_failures_are_scoped_sanitized_throttled_and_recoverable(self):
