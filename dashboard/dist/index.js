@@ -1722,6 +1722,9 @@ SOFTWARE.
               const status = verified(row) ? (running.length || recent ? 'Active' : 'Available')
                 : ['Active', 'Available'].includes(row.status) ? 'Usage unknown' : row.status
               const detail = row.health_detail || row.reason || (row.cooldown_until && 'Retry after ' + resetText(row.cooldown_until))
+              const credits = row.manual_resets
+              const expiry = Number.isFinite(credits?.expires_at) && credits.expires_at > now
+                ? new Date(credits.expires_at * 1000) : null
               const name = row.alias || row.label
               const eye = (masked ? 'Show ' : 'Hide ') + name
               const action = row.status === 'Parked' ? 'Unpark' : 'Park'
@@ -1736,7 +1739,12 @@ SOFTWARE.
                       h('path', { d: 'M4 16L16 4a3 3 0 0 1 4 4L8 20l-5 1zM14 6l4 4' }))),
                   h('span', { className: 'bm-pool-status', 'data-status': status }, status),
                   showUsage ? h(AccountTokens, { tokens: row.tokens }) : null,
-                  detail ? h('small', { className: 'bm-muted bm-health-detail' }, detail) : null),
+                  detail ? h('small', { className: 'bm-muted bm-health-detail' }, detail) : null,
+                  Number.isSafeInteger(credits?.count) && credits.count > 0 && Number.isFinite(expiry?.getTime())
+                    ? h('small', { className: 'bm-muted bm-manual-resets' },
+                      h('strong', null, credits.count + (credits.count === 1 ? ' manual reset left' : ' manual resets left')),
+                      ' · Next expiry ', h('time', { dateTime: expiry.toISOString(), title: expiry.toString() },
+                        resetText(credits.expires_at))) : null),
                 h(AccountQuota, { quota: row.session }), h(AccountQuota, { weekly: true, quota: row.weekly }),
                 h('div', { className: 'bm-pool-bots' }, recent
                   ? h('small', { className: 'bm-muted', title: 'Recent usage only. The agent and model are not confirmed.' },
@@ -2581,7 +2589,7 @@ SOFTWARE.
   .bm-pool-status { padding: 0 5px; border: 1px solid var(--bm-border); border-radius: 10px; font-size: 11px; color: var(--bm-muted); }
   .bm-pool-status[data-status="Active"] { color: var(--bm-ok-c); }
   .bm-pool-status:not([data-status="Available"]):not([data-status="Active"]):not([data-status="Parked"]) { color: var(--bm-warn-c); }
-  .bm-health-detail { flex-basis: 100%; overflow-wrap: anywhere; }
+  .bm-health-detail, .bm-manual-resets { flex-basis: 100%; overflow-wrap: anywhere; }
   @container (max-width: 660px) {
     .bm-pool-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
     .bm-pool-row .bm-pool-actions { grid-column: 2; grid-row: 1; justify-content: flex-end; }

@@ -485,6 +485,71 @@ class PoolApiTests(unittest.TestCase):
         self.assertEqual(check(False), 'Unknown')
         self.assertEqual(check(False, pool._SIGN_IN), 'Sign-in required')
 
+    def test_manual_resets_show_only_usable_credits_and_nearest_expiry(self):
+        pool = self.api.account_pool
+        from datetime import datetime, timezone
+        now = 1800000000
+        def credit(key, seconds, **fields):
+            expiry = datetime.fromtimestamp(now + seconds, timezone.utc).isoformat()
+            return dict({'id': key, 'status': 'available', 'expires_at': expiry,
+                         'is_supported_by_plan': True}, **fields)
+        credits = [credit('a', 300), credit('b', 120), credit('c', 0),
+                   credit('d', 10, status='redeemed'), credit('e', 20, is_supported_by_plan=False),
+                   credit('f', 5, expires_at='bad'), credit('b', 120)]
+        parse = pool._reset_expiries
+        self.assertEqual(parse({'available_count': 2, 'credits': credits}, now), (now + 120, now + 300))
+        for data in (None, {}, {'credits': []}, {'available_count': 0, 'credits': credits},
+                     {'available_count': 1, 'credits': [None, credit('z', -30)]}):
+            self.assertEqual(parse(data, now), ())
+
+    def test_manual_reset_inventory_is_read_only_scoped_cached_and_optional(self):
+        import httpx
+        import threading
+        from datetime import datetime, timezone
+        start = threading.Thread.start
+        pool = self.api.account_pool
+        provider = 'openai-codex'
+        def login(name, **kw):
+            return dict(id=name, auth_type='oauth', access_token='SECRET-' + name, **kw)
+        auth.write_credential_pool(provider, [login('yes'), login('none'), login('denied'),
+            login('custom', base_url='https://example.invalid'), login('dead', last_status='dead')])
+        before = auth.read_credential_pool(provider)
+        now = int(time.time())
+        def credit(seconds):
+            return {'status': 'available', 'id': 'PRIVATE' + str(seconds),
+                    'expires_at': datetime.fromtimestamp(now + seconds, timezone.utc).isoformat()}
+        def fetch(url, *, headers, **opts):
+            name = headers['ChatGPT-Account-ID']
+            if name == 'denied':
+                return httpx.Response(403)
+            items = [credit(900), credit(30)] if name == 'yes' else []
+            return httpx.Response(200, json={'available_count': len(items), 'credits': items})
+        def read():
+            response = self.client.get('/account-pool')
+            self.assertEqual(response.status_code, 200)
+            self.assertNotIn('SECRET-', response.text)
+            self.assertNotIn('PRIVATE', response.text)
+            return {r['id']: r for r in response.json()['accounts'] if r['provider'] == provider}
+        with (patch.object(pool, '_refresh_inventory'),
+              patch.object(threading.Thread, 'start', lambda th: th.run() if th.name == 'agent-model-resets' else start(th)),
+              patch('agent.codex_headers.codex_account_headers', side_effect=lambda t: {'ChatGPT-Account-ID': t[7:]}),
+              patch('httpx.get', side_effect=fetch) as get):
+            initial = read()
+            rows = read()
+            self.assertEqual(rows['yes'].get('manual_resets'), {'count': 2, 'expires_at': now + 30})
+            for key in ('none', 'denied', 'custom', 'dead'):
+                self.assertIsNone(rows[key].get('manual_resets'))
+                self.assertEqual(rows[key]['status'], initial[key]['status'])
+            with patch.object(time, 'time', return_value=now + 31):
+                self.assertEqual(read()['yes']['manual_resets'], {'count': 1, 'expires_at': now + 900})
+            self.assertEqual(get.call_count, 3)
+            for call in get.call_args_list:
+                self.assertEqual(call.args[0], 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits')
+                self.assertFalse(call.kwargs['follow_redirects'])
+                headers = call.kwargs['headers']
+                self.assertEqual(headers['Authorization'], 'Bearer SECRET-' + headers['ChatGPT-Account-ID'])
+        self.assertEqual(auth.read_credential_pool(provider), before)
+
     def test_recovered_billing_marker_is_not_a_current_account_error(self):
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
         from datetime import datetime, timezone

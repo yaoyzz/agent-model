@@ -47,7 +47,16 @@ export default {
       },
       get storage() { return ctx.storage },
       version: '${version}',
-      request: (path, opts) => ctx.rest(path, opts || {})
+      request(path, opts) {
+        // Desktop inherits the focused workspace, which may not own the shared pool
+        // or the agent editor. Ask Hermes for the owner's grant; keep bot as target.
+        const route = path.split('?', 1)[0]
+        if (route === '/agent' || route === '/agent/plugins' || route === '/agent/routines' ||
+            route === '/account-pool' || route.startsWith('/account-pool/')) {
+          path += (path.includes('?') ? '&' : '?') + 'profile=default'
+        }
+        return ctx.rest(path, opts || {})
+      }
     })
     const Page = app.AgentModelPage
     ctx.onDispose(() => app.dispose())

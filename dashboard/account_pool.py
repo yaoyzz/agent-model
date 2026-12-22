@@ -691,6 +691,95 @@ def _diagnostics_supported(cache):
     return all(callable(getattr(cache, k, None)) for k in hooks) and all(hasattr(cache, k) for k in state)
 
 
+def _reset_expiries(payload, now):
+    """Only confirmed, unspent Codex credits. Never confuse quota windows with credits."""
+    from datetime import datetime
+
+    if not isinstance(payload, dict) or not isinstance(payload.get('credits'), list):
+        return ()
+    count = payload.get('available_count')
+    if type(count) is not int or count <= 0:
+        return ()
+    valid = {}
+    for item in payload['credits']:
+        if (not isinstance(item, dict) or item.get('status') != 'available'
+                or item.get('is_supported_by_plan') is False or item.get('redeemed_at')
+                or not isinstance(item.get('id'), str) or not item['id']):
+            continue
+        try:
+            dt = datetime.fromisoformat(item['expires_at'].replace('Z', '+00:00'))
+            if dt.tzinfo is not None and dt.timestamp() > now:
+                valid[item['id']] = dt.timestamp()
+        except (AttributeError, KeyError, ValueError, TypeError, OverflowError, OSError):
+            continue
+    return tuple(sorted(valid.values())[:count])
+
+
+# Independent of native quota refresh and credential health. Only keep a grant
+# fingerprint and expiry times; a denied or unavailable inventory is just blank.
+_reset_lock = threading.Lock()
+_reset_cache = {}
+_reset_pending = set()
+
+
+def _manual_resets(request, now, due):
+    if not request or request['provider'] != 'openai-codex':
+        return None
+    from hashlib import sha256
+    try:
+        from agent.codex_headers import codex_account_headers
+        token = request['api_key']
+        headers = codex_account_headers(token)
+        if not headers.get('ChatGPT-Account-ID'):
+            return None  # Never fall back to a different workspace.
+    except (ImportError, ValueError, TypeError, AttributeError, RuntimeError):
+        return None
+    key = sha256(token.encode()).digest()
+    with _reset_lock:
+        until, expiries = _reset_cache.get(key, (0, ()))
+        clock = time.monotonic()
+        if until <= clock and key not in _reset_pending:
+            due[key] = {**headers, 'Authorization': 'Bearer ' + token}
+        if until + 30 <= clock:  # Allow one poll to replace the previous summary.
+            return None
+    active = [ts for ts in expiries if ts > now]
+    return {'count': len(active), 'expires_at': active[0]} if active else None
+
+
+def _refresh_resets(due):
+    # Claim only after the inventory was built, rechecking for concurrent polls.
+    with _reset_lock:
+        clock = time.monotonic()
+        due = {key: headers for key, headers in due.items()
+               if key not in _reset_pending and _reset_cache.get(key, (0, ()))[0] <= clock}
+        if not due:
+            return
+        _reset_pending.update(due)
+
+    def refresh():
+        for key, headers in due.items():
+            expiries = ()
+            try:
+                import httpx
+                response = httpx.get('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits',
+                                     headers=headers, timeout=6, follow_redirects=False)
+                if response.status_code == 200:
+                    expiries = _reset_expiries(response.json(), time.time())
+            except Exception:
+                pass  # Optional GET: no provider errors or account identifiers in the UI/log.
+            with _reset_lock:
+                if len(_reset_cache) >= 512 and key not in _reset_cache:
+                    _reset_cache.pop(next(iter(_reset_cache)))
+                _reset_cache[key] = (time.monotonic() + 120, expiries)
+                _reset_pending.discard(key)
+
+    try:
+        threading.Thread(target=refresh, daemon=True, name='agent-model-resets').start()
+    except RuntimeError:
+        with _reset_lock:
+            _reset_pending.difference_update(due)
+
+
 def _refresh_inventory(requests):
     from agent import account_usage_cache as cache
 
@@ -824,7 +913,7 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
     parked = {(r.get('_provider'), r.get('id')) for r in meta if isinstance(r, dict)
               and isinstance(r.get('_provider'), str) and isinstance(r.get('id'), str)} if isinstance(meta, list) else set()
     privacy = _json(root / 'account-pool.json', 1 << 20).get('mask_emails') is True
-    requests, rows = [], []
+    requests, rows, reset_due = [], [], {}
     rotation = 'unavailable'
     with home_scope(root):
         claude = claude or ClaudeLogins(root)
@@ -842,6 +931,7 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                     continue
                 borrowed = provider == 'anthropic' and detached is not None
                 entry = detached if borrowed else PooledCredential.from_dict(provider, raw)
+                request = None
                 try:
                     entry = claude.hydrate(entry, raw, homes or (root,))
                     snap, request = _usage_snapshot(entry, requests)
@@ -874,9 +964,13 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                              'in_rotation': status in ('Available', 'Active'),
                              'status': status, 'reason': reason, 'health_detail': reason,
                              'weekly': weekly, 'session': session,
+                             'manual_resets': _manual_resets(request, now, reset_due)
+                             if block is None and entry.last_status != 'dead' else None,
                              'cooldown_until': until if status == 'Rate-Limited' and until and until > now else None,
                              'usage_at': fetched, 'bots': bots, 'tokens': usage})
                 matched[tracker_key] = rows[-1]
+        if reset_due:
+            _refresh_resets(reset_due)
         if requests:
             _refresh_inventory(requests)
         if api is not None:

@@ -1148,6 +1148,23 @@ test('deleting only the confirmed account refreshes the list', async t => {
   assert.equal(remove(), null)
 })
 
+test('manual resets show a count and the nearest local expiry only when available', async t => {
+  const backend = makeBackend()
+  const due = Math.floor(Date.now() / 1000) + 7200
+  const row = (id, count, expires_at) => ({ id, label: id, provider: 'openai-codex', bots: [],
+    status: 'Rate-Limited', manual_resets: count == null ? null : { count, expires_at } })
+  backend.accounts = () => ({ accounts: [row('A', 2, due), row('B'), row('C', 0, due), row('D', 1, due - 8000), row('E', 1, due)] })
+  const page = await mount(t, backend)
+  const badges = [...page.querySelectorAll('.bm-manual-resets')]
+  assert.equal(badges.length, 2)
+  assert.match(badges[0].textContent, /2 manual resets left.*Next expiry/)
+  assert.match(badges[1].textContent, /1 manual reset left/)
+  assert.equal(badges[0].querySelector('time').dateTime, new Date(due * 1000).toISOString())
+  assert.equal(badges[0].querySelector('time').textContent, new Date(due * 1000).toLocaleString(undefined,
+    { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+  assert.equal(badges[0].closest('.bm-pool-row').querySelector('.bm-pool-status').textContent, 'Rate-Limited')
+})
+
 test('Codex session drops mark only that login Active for 15 minutes, without guessing a bot', async t => {
   const backend = makeBackend()
   let now = 1800000000
@@ -1740,7 +1757,18 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
         if (restricted) throw new Error('Storage disabled')
         return { get: (key, fallback) => prefs.get(key) ?? fallback, set: (key, value) => prefs.set(key, value) }
       },
-      rest: (path, opts) => backend.handle(path, opts),
+      rest: async (path, opts) => {
+        // A named workspace supplies the implicit grant unless a URL selects the owner.
+        const url = new URL(path, 'http://desktop.test')
+        const route = url.pathname
+        if (['/agent', '/agent/plugins', '/agent/routines', '/account-pool'].includes(route) || route.startsWith('/account-pool/')) {
+          if ((url.searchParams.get('profile') || 'planner') !== 'default') {
+            throw new Error('403: Switch Hermes to the default profile to edit agents.')
+          }
+          url.searchParams.delete('profile')
+        } else assert.equal(url.searchParams.has('profile'), false)
+        return backend.handle(route + url.search, opts)
+      },
       onDispose: fn => disposers.push(fn),
       registerMany: list => { contributions = list; return () => {} }
     })
@@ -1752,6 +1780,36 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
     assert.equal(navigated, '/agent-model')
 
     const Page = () => byId.page.render()
+    // The owner authorizes the request; the selected bot is still the target.
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const rootEl = createRoot(container)
+    backend.agent = (path, body) => {
+      if (path === '/agent?bot=alpha') return { bot: 'alpha', revision: 'r1', name: 'Alpha', description: '', soul: '', skills: [] }
+      if (path === '/agent') return body
+      const kind = path.split('?')[0].split('/').pop()
+      return { bot: 'alpha', revision: 'r1', [kind]: [] }
+    }
+    try {
+      await act(async () => rootEl.render(React.createElement(Page)))
+      await act(async () => chip(container, 'Alpha Bot').querySelector('.bm-agent-settings').click())
+      const name = () => container.querySelector('[aria-label="Display name"]')
+      assert.equal(name()?.value, 'Alpha', container.querySelector('.bm-modal [role="alert"]')?.textContent)
+      assert.ok(backend.calls.some(c => c.path === '/account-pool'))
+      const click = title => act(async () => [...container.querySelectorAll('.bm-modal button')].find(b => b.textContent === title).click())
+      for (const tab of ['Plugins', 'Routines']) {
+        await click(tab)
+        assert.ok(backend.calls.some(c => c.path === '/agent/' + tab.toLowerCase() + '?bot=alpha'))
+      }
+      await click('Profile')
+      await act(async () => setValue(name(), 'Scout'))
+      await click('Save agent')
+      assert.equal(backend.calls.find(c => c.path === '/agent' && c.method === 'POST')?.body.bot, 'alpha')
+    } finally {
+      await act(async () => rootEl.unmount())
+      container.remove()
+      backend.calls.length = 0
+    }
     await exercise(Page, backend)
     assert.equal(backend.opened.id, 'chat-1')
     assert.equal(backend.opened.profile, 'alpha')
