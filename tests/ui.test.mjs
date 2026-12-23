@@ -72,6 +72,8 @@ function makeBackend() {
     if (path === '/account-pool') return backend.accounts()
     if (path === '/account-pool/alias') return backend.alias(body)
     if (path === '/account-pool/delete') return backend.remove(body)
+    if (path === '/account-pool/reset') return backend.reset(body)
+    if (path === '/account-pool/api-key' || path === '/account-pool/limits') return backend.key(path, body)
     if (path === '/account-pool/park') return backend.park(body)
     if (path.startsWith('/account-pool/signin/')) return backend.signin(path, body)
     if (path === '/assign') {
@@ -854,6 +856,40 @@ test('Enable Agent Model turns on model and account ranking for a rule group', a
   await waitFor(() => /Agent Model is on for alpha/.test(page.textContent), 'success toast')
 })
 
+test('a card says when a hand edit paused automatic provider choice', async t => {
+  const backend = makeBackend()
+  backend.snapshot = s => ({ ...s, bots: s.bots.map(b => ({ ...b, route_paused: b.name === 'alpha' })) })
+  const page = await mount(t, backend)
+  const marks = [...page.querySelectorAll('.bm-route-paused')]
+  assert.equal(marks.length, 1)
+  assert.match(marks[0].getAttribute('title'), /changed by hand.*Apply/)
+  assert.equal(marks[0].textContent, 'Routing paused')
+})
+
+test('a rule group shows when Grok Build is being installed for its agents, and lets a failure be retried', async t => {
+  const backend = makeBackend()
+  const am = { default: { status: 'active' }, beta: { status: 'active' }, alpha: { status: 'grok', job: 'running', error: '' } }
+  backend.snapshot = s => ({ ...s, bots: s.bots.map(b => ({ ...b, agent_model: am[b.name] })) })
+  backend.agentModel = () => am
+  backend.enableAgentModel = body => ({ started: body.bots, bots: am })
+  let poll
+  const set = window.setInterval.bind(window)
+  t.mock.method(window, 'setInterval', (fn, ms) => ms !== 2000 ? set(fn, ms) : (poll = fn, 2000))
+  const page = await mount(t, backend)
+  const bar = () => card(page, 'Smart').querySelector('.bm-am')
+  assert.match(bar().textContent, /^Installing Grok Build….*Installing…$/)
+  assert.ok(bar().querySelector('button').disabled)
+  am.alpha = { status: 'grok', job: 'failed', error: 'no network' }
+  await act(async () => { poll() })
+  await waitFor(() => /Could not install Grok Build for Alpha Bot/.test(bar().textContent), 'failure names the agent')
+  await waitFor(() => /Grok Build was not installed for alpha: no network/.test(page.textContent), 'failure toast')
+  await act(async () => bar().querySelector('button').click())
+  assert.deepEqual(backend.calls.find(c => c.path === '/agent-model/enable').body, { bots: ['alpha'] })
+  am.alpha = { status: 'grok' }
+  await act(async () => [...page.querySelectorAll('button')].find(b => /Refresh/.test(b.textContent + b.title)).click())
+  await waitFor(() => bar().querySelector('button').textContent === 'Install Grok Build', 'can be started by hand')
+})
+
 test('reset countdowns use session hours/minutes and weekly days/hours, refreshing as time passes', async t => {
   const backend = makeBackend()
   const start = 1900000000
@@ -1148,20 +1184,162 @@ test('deleting only the confirmed account refreshes the list', async t => {
   assert.equal(remove(), null)
 })
 
-test('manual resets show a count and the nearest local expiry only when available', async t => {
+const dollars = (spent, limit, hours) => ({ spent, limit, used_percent: spent / limit * 100, remaining: 100 - spent / limit * 100,
+  reset_at: Date.now() / 1000 + hours * 3600 + 30 })
+const grokRow = more => ({ provider: 'grok-build', id: 'key1', label: 'Work key', login: 'api-key', status: 'Available',
+  in_rotation: true, can_limit: true, can_delete: true, session: null, weekly: null, monthly: null, ...more })
+
+test('API key shows dollars and percent used for each limit, and only for limits that exist', async t => {
   const backend = makeBackend()
-  const due = Math.floor(Date.now() / 1000) + 7200
+  backend.accounts = () => ({ can_park: true, accounts: [
+    grokRow({ weekly: dollars(12.5, 50, 49), monthly: dollars(20, 200, 200) }), grokRow({ id: 'key2', label: 'Free key' })] })
+  const page = await mount(t, backend)
+  const [row, free] = page.querySelectorAll('.bm-pool-row')
+  const spend = [...row.querySelectorAll('.bm-pool-spend')].map(e => e.textContent)
+  assert.deepEqual(spend, ['Weekly used25%$12.50 of $50 · Resets in 2d 1h', 'Monthly used10%$20 of $200 · Resets in 8d 8h'])
+  const meter = row.querySelectorAll('[role=progressbar]')[1]
+  assert.equal(meter.getAttribute('aria-valuenow'), '10')
+  assert.equal(meter.firstChild.style.width, '10%')
+  assert.equal(row.querySelector('.bm-pool-status').textContent, 'Available')
+  assert.match(free.textContent, /No spending limit.*Agents won.t switch to Grok Build automatically.*a rule that names it can still spend/)
+  assert.equal(page.querySelector('[aria-label="Reset Work key"]'), null)
+})
+
+test('limits dialog saves three optional dollar amounts', async t => {
+  const backend = makeBackend()
+  backend.key = () => ({ ok: true })
+  backend.accounts = () => ({ can_park: true, accounts: [grokRow({ weekly: dollars(12.5, 50, 49) })] })
+  const page = await mount(t, backend)
+  await act(async () => page.querySelector('[aria-label="Limits Work key"]').click())
+  const input = label => page.querySelector(`.bm-modal [aria-label="${label}"]`)
+  const save = () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Save limits')
+  assert.deepEqual(['5-hour limit', 'Weekly limit', 'Monthly limit'].map(l => input(l).value), ['', '50', ''])
+  await act(async () => setValue(input('Weekly limit'), '-1'))
+  assert.ok(save().disabled)
+  await act(async () => setValue(input('Weekly limit'), ''))
+  await act(async () => setValue(input('Monthly limit'), '200'))
+  await act(async () => save().click())
+  assert.deepEqual(backend.calls.filter(c => c.path === '/account-pool/limits').map(c => c.body),
+    [{ provider: 'grok-build', id: 'key1', session: null, weekly: null, monthly: 200 }])
+  assert.equal(page.querySelector('.bm-modal'), null)
+})
+
+test('adding an API key sends it once and never keeps it on the page', async t => {
+  const backend = makeBackend()
+  let reject = true
+  backend.key = () => { if (reject) throw new Error('400: {"detail":"Grok Build did not accept this key"}'); return { ok: true } }
+  backend.accounts = () => ({ accounts: [], can_add_key: true })
+  const page = await mount(t, backend)
+  const button = label => [...page.querySelectorAll('button')].find(b => b.textContent === label)
+  await act(async () => button('+Add API Key').click())
+  const input = label => page.querySelector(`.bm-modal [aria-label="${label}"]`)
+  assert.equal(input('API key').type, 'password')
+  assert.equal(input('Monthly limit').value, '')
+  await act(async () => setValue(input('Name'), 'Work'))
+  await act(async () => setValue(input('API key'), 'crsr_fixture_key_0123456789'))
+  await act(async () => setValue(input('Monthly limit'), '200'))
+  await act(async () => button('Add key').click())
+  assert.match(page.querySelector('.bm-modal [role=alert]').textContent, /did not accept/)
+  reject = false
+  await act(async () => button('Add key').click())
+  assert.equal(page.querySelector('.bm-modal'), null)
+  assert.deepEqual(backend.calls.at(-2).body ?? backend.calls.at(-1).body, { provider: 'grok-build', label: 'Work',
+    key: 'crsr_fixture_key_0123456789', limits: { session: null, weekly: null, monthly: 200 } })
+  assert.ok(!page.innerHTML.includes('crsr_') && !JSON.stringify({ ...window.localStorage }).includes('crsr_'))
+})
+
+function resetFixture(backend) {
+  const row = { provider: 'openai-codex', id: 'one', label: 'Work', status: 'Rate-Limited',
+    session: { remaining: 0, reset_at: Date.now() / 1000 + 3600 },
+    weekly: { remaining: 20, reset_at: Date.now() / 1000 + 86400 },
+    manual_resets: { count: 2, expires_at: Date.now() / 1000 + 900 }, reset_offer: 'offer-one' }
+  backend.accounts = () => ({ accounts: [row], can_park: true })
+  backend.reset = () => { row.reset_offer = null; row.manual_resets = null; return { outcome: 'reset', verified: true } }
+  return row
+}
+
+async function confirmReset(page, backend) {
+  const reset = page.querySelector('[aria-label="Reset Work"]')
+  assert.ok(reset && !reset.disabled)
+  assert.equal(reset.nextElementSibling.textContent, 'Park')
+  const row = reset.closest('.bm-pool-row')
+  assert.equal(row.querySelector('.bm-pool-status').textContent, 'Rate-Limited')
+  assert.deepEqual([...row.querySelectorAll('.bm-pool-quota')].map(q => [
+    q.querySelector('[role=progressbar]').getAttribute('aria-label'), q.querySelector('strong').textContent,
+    q.dataset.level, !!q.querySelector('time')
+  ]), [['Session left', '0%', 'empty', true], ['Weekly left', '20%', 'normal', true]])
+  const button = label => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === label)
+  const requests = () => backend.calls.filter(c => c.path === '/account-pool/reset')
+  await act(async () => reset.click())
+  assert.match(page.querySelector('.bm-modal').textContent, /Work.*one reset credit.*weekly.*session/i)
+  assert.match(page.querySelector('.bm-modal').textContent, /Weekly quota remaining: 20%.*Renews/i)
+  await act(async () => button('Cancel').click())
+  assert.equal(requests().length, 0)
+  await act(async () => reset.click())
+  await act(async () => { const b = button('Use 1 reset'); b.click(); b.click() })
+  assert.deepEqual(requests(), [{ path: '/account-pool/reset', method: 'POST',
+    body: { provider: 'openai-codex', id: 'one', offer: 'offer-one', confirm: true } }])
+  assert.match(page.querySelector('.bm-pool').textContent, /Weekly reset verified/)
+  assert.ok(page.querySelector('[aria-label="Reset Work"]').disabled)
+}
+
+test('weekly reset requires confirmation, uses one credit and reloads the row', async t => {
+  const backend = makeBackend()
+  resetFixture(backend)
+  await confirmReset(await mount(t, backend), backend)
+})
+
+test('weekly reset rejects a changed credit while the confirmation is open', async t => {
+  const backend = makeBackend()
+  const row = resetFixture(backend)
+  const page = await mount(t, backend)
+  await act(async () => page.querySelector('[aria-label="Reset Work"]').click())
+  row.reset_offer = 'offer-two'
+  await act(async () => page.querySelector('[aria-label="Refresh Account Config"]').click())
+  assert.ok(page.querySelector('.bm-modal .bm-btn--danger').disabled)
+  assert.ok(!backend.calls.some(c => c.path === '/account-pool/reset'))
+})
+
+test('Claude reset opens official usage and tracks only user-reported offers locally', async t => {
+  const backend = makeBackend()
+  const now = Date.now()
+  backend.accounts = () => ({ accounts: ['Personal', 'Other'].map(id => ({ id, label: id, provider: 'anthropic',
+    read_only: true, status: 'Available', weekly: { remaining: 60, reset_at: now / 1000 + 86400 } })) })
+  const page = await mount(t, backend)
+  const reset = () => page.querySelector('[aria-label="Reset Personal"]')
+  assert.ok(reset())
+  const weekly = page.querySelector('.bm-pool-quota time')
+  assert.ok(weekly.title && weekly.dateTime)
+  assert.equal(page.querySelector('.bm-manual-resets'), null)
+  await act(async () => reset().click())
+  const modal = () => page.querySelector('.bm-modal')
+  assert.equal(modal().querySelector('a').href, 'https://claude.ai/settings/usage')
+  const save = () => modal().querySelector('.bm-btn--primary')
+  assert.ok(save().disabled)
+  const date = new Date(now + (5 * 24 + 1) * 3600000 + 90000)
+  const local = new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+  await act(async () => setValue(modal().querySelector('[type=number]'), '2'))
+  await act(async () => setValue(modal().querySelector('[type=datetime-local]'), local))
+  await act(async () => save().click())
+  assert.equal(page.querySelectorAll('.bm-manual-resets').length, 1)
+  assert.match(page.querySelector('.bm-manual-resets').textContent, /2 reset 5d 1h.*manual/i)
+  await act(async () => reset().click())
+  await act(async () => [...modal().querySelectorAll('button')].find(b => b.textContent === 'Clear').click())
+  assert.equal(page.querySelector('.bm-manual-resets'), null)
+  assert.ok(!backend.calls.some(c => c.method === 'POST'))
+})
+
+test('manual resets show count and time until the first expiry, not the renewal', async t => {
+  const backend = makeBackend()
+  const now = Math.floor(Date.now() / 1000)
+  const due = now + 5 * 86400 + 3600 + 30
   const row = (id, count, expires_at) => ({ id, label: id, provider: 'openai-codex', bots: [],
     status: 'Rate-Limited', manual_resets: count == null ? null : { count, expires_at } })
-  backend.accounts = () => ({ accounts: [row('A', 2, due), row('B'), row('C', 0, due), row('D', 1, due - 8000), row('E', 1, due)] })
+  backend.accounts = () => ({ accounts: [row('A', 2, due), row('B'), row('C', 0, due), row('D', 1, now - 1), row('E', 1, now + 3905)] })
   const page = await mount(t, backend)
   const badges = [...page.querySelectorAll('.bm-manual-resets')]
-  assert.equal(badges.length, 2)
-  assert.match(badges[0].textContent, /2 manual resets left.*Next expiry/)
-  assert.match(badges[1].textContent, /1 manual reset left/)
+  assert.deepEqual(badges.map(e => e.textContent), ['2 reset 5d 1h', '1 reset 1h 5m'])
   assert.equal(badges[0].querySelector('time').dateTime, new Date(due * 1000).toISOString())
-  assert.equal(badges[0].querySelector('time').textContent, new Date(due * 1000).toLocaleString(undefined,
-    { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
   assert.equal(badges[0].closest('.bm-pool-row').querySelector('.bm-pool-status').textContent, 'Rate-Limited')
 })
 
@@ -1791,7 +1969,9 @@ test('desktop bundle registers page, nav and palette through the plugin SDK', as
       return { bot: 'alpha', revision: 'r1', [kind]: [] }
     }
     try {
+      resetFixture(backend)
       await act(async () => rootEl.render(React.createElement(Page)))
+      await confirmReset(container, backend)
       await act(async () => chip(container, 'Alpha Bot').querySelector('.bm-agent-settings').click())
       const name = () => container.querySelector('[aria-label="Display name"]')
       assert.equal(name()?.value, 'Alpha', container.querySelector('.bm-modal [role="alert"]')?.textContent)

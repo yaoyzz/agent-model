@@ -801,7 +801,8 @@ def assess_route(
 # --------------------------------------------------------------------------------------------
 
 def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
-                health: Callable[[Optional[dict]], dict]) -> dict:
+                health: Callable[[Optional[dict]], dict],
+                follows: Optional[Callable[[dict, dict, dict], bool]] = None) -> dict:
     """Assemble the page payload. ``bots`` carry ``name`` (+ optional display fields); ``read_cfg``
     returns a bot's raw config dict; ``health`` assesses one route."""
     names = {b["name"] for b in bots}
@@ -846,7 +847,7 @@ def build_state(data: dict, bots: list[dict], read_cfg: Callable[[dict], Any],
             "primary": primary, "fallbacks": chain,
             "primary_key": assess(primary), "fallback_keys": [assess(r) for r in chain],
             "rule_id": rule["id"] if rule else None,
-            "in_sync": config_matches_rule(cfg, rule) if rule else None,
+            "in_sync": (follows(b, cfg, rule) if follows else config_matches_rule(cfg, rule)) if rule else None,
             "config_error": err,
         })
 

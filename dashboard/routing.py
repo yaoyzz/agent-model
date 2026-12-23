@@ -1,0 +1,125 @@
+"""Choose between providers that serve the same model.
+
+A rule names one model. When a subscription login and a Grok Build API key can both serve it, the
+provider whose best account has the most weekly headroom per hour goes first and the other backs it
+up. The rule itself never changes: only the route written to an agent's config does. New sessions use
+it, and so does the next message of a gateway chat that follows its profile's model.
+"""
+import importlib.util
+import sys
+from itertools import permutations
+from pathlib import Path
+
+ACCOUNTS = ('anthropic', 'openai-codex')
+GROK = 'grok-build'
+PROVIDERS = (*ACCOUNTS, GROK)
+# A challenger must beat the provider in use by this much, or close scores would alternate.
+SWITCH_MARGIN = 1.15
+# The only states that prove a login cannot serve. Anything else unmeasured may be a healthy login.
+UNUSABLE = ('Rate-Limited', 'Sign-in required', 'Suspended', 'Parked')
+
+
+def _load(name, path):
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return module
+
+
+def _canonical(model):
+    path = Path(__file__).resolve().parents[1] / 'provider' / 'budget.py'
+    return _load(f'agent_model_budget_{path.stat().st_mtime_ns}', path).canonical_model(model)
+
+
+def _name(model):
+    """Comparable model name that keeps a ``-fast`` model apart: it costs twice as much."""
+    fast = str(model).split('@', 1)[0].strip().lower().endswith('-fast')
+    return _canonical(model) + ('-fast' if fast else '')
+
+
+def _same(a, b):
+    return a['provider'] == b['provider'] and _name(a['model']) == _name(b['model'])
+
+
+def twins(route, catalogs):
+    """*route* first, then the same model on every other provider that lists it."""
+    if route.get('provider') not in PROVIDERS or route.get('base_url'):
+        return [route]
+    want, out = _name(route['model']), [route]
+    for provider in PROVIDERS:
+        if provider == route['provider']:
+            continue
+        model = next((m for m in catalogs.get(provider) or () if '@' not in m and _name(m) == want), None)
+        if model:
+            out.append({**route, 'provider': provider, 'model': model})
+    return out
+
+
+def _rate(row, now):
+    """Weekly points left per hour, or ``None`` when the account is not measured or not selectable."""
+    week = row.get('ranked_week', row.get('weekly'))
+    if not row.get('in_rotation') or not week or not week.get('reset_at'):
+        return None
+    return week['remaining'] / max((week['reset_at'] - now) / 3600, 1 / 60)
+
+
+def _key_score(rows, now):
+    """Best rate of the API keys, or 0 when they must not be used automatically: Hermes can pick any
+    selectable key, so a single one without a weekly or monthly limit rules them all out."""
+    rates = [_rate(r, now) for r in rows if r.get('in_rotation')]
+    return 0 if not rates or None in rates else max(rates)
+
+
+def _login_score(rows, now):
+    """``(best measured rate, complete)``. Incomplete: a login that may be healthy could not be read,
+    so the rate is only a lower bound."""
+    rates = [_rate(r, now) for r in rows if r.get('status') not in UNUSABLE]
+    return max((r for r in rates if r is not None), default=0), bool(rows) and None not in rates
+
+
+def _rule(rule, chain):
+    kept = [f for f in rule.get('fallbacks') or [] if not any(_same(f, c) for c in chain)]
+    return {**rule, 'primary': chain[0], 'fallbacks': [*chain[1:], *kept]}
+
+
+def routed(rule, accounts, catalogs, *, now, current=None):
+    """The rule with its primary on the best-ranked provider, or *rule* itself when there is no choice."""
+    options = twins(rule['primary'], catalogs)
+    if len(options) < 2:
+        return rule
+    scored = []
+    for position, route in enumerate(options):
+        provider = route['provider']
+        rows = [r for r in accounts if r['provider'] == provider]
+        if provider == GROK:
+            score, complete = _key_score(rows, now), True
+            if not score and route is not rule['primary']:
+                continue
+        elif not rows and route is not rule['primary']:
+            continue
+        else:
+            score, complete = _login_score(rows, now)
+        score *= SWITCH_MARGIN if provider == current else 1
+        # Missing data is no reason to spend money ...
+        tier = 0 if not complete else 1 if score else 2
+        scored.append([tier, -score, position, route])
+    if len(scored) < 2:
+        return rule
+    known = min((item[1] for item in scored if item[3]['provider'] != GROK), default=0)
+    if any(item[0] == 0 for item in scored):
+        for item in scored:  # ... nor to undo a choice another process made with better data, unless
+            if item[3]['provider'] == GROK == current and item[0] == 1 and item[1] <= known:
+                item[0] = -1  # what is known already favours a login.
+    return _rule(rule, [item[3] for item in sorted(scored, key=lambda item: item[:3])])
+
+
+def follows(cfg, rule, catalogs, matches):
+    """Whether a config is the rule, or the rule on any of its equivalent providers."""
+    if matches(cfg, rule):
+        return True
+    options = twins(rule['primary'], catalogs)
+    return any(matches(cfg, _rule(rule, list(chain)))
+               for size in range(1, len(options) + 1) for chain in permutations(options, size))

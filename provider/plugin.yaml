@@ -1,0 +1,9 @@
+name: grok-build
+kind: model-provider
+version: 0.1.0
+requires_hermes: ">=1.0.0"
+description: Grok Build (formerly Cursor) models by API key, with 5-hour, weekly and monthly dollar limits.
+author: K12
+license: MIT
+python_dependencies:
+  - cursor-sdk>=1.6.1,<2

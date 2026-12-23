@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -139,12 +140,20 @@ def _clean(text: str) -> str:
     return lines[-1][:300] if lines else ""
 
 
-def run_cli(profile: str, args: list[str]) -> tuple[bool, str]:
+def root_of(home: Path) -> Path:
+    """The Hermes root that owns the profile at *home*."""
+    home = Path(home)
+    return home.parent.parent if home.parent.name == "profiles" else home
+
+
+def run_cli(profile: str, args: list[str], root: Optional[Path] = None) -> tuple[bool, str]:
+    """Run the CLI for *profile*. *root* pins the Hermes home a queued job was started for."""
+    env = {**os.environ, **({"HERMES_HOME": str(root)} if root else {})}
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         proc = subprocess.run([*hermes_argv(), "-p", profile, *args], stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=RUN_TIMEOUT, env=dict(os.environ), creationflags=flags)
+                              timeout=RUN_TIMEOUT, env=env, creationflags=flags)
     except subprocess.TimeoutExpired:
         return False, f"Hermes did not finish within {RUN_TIMEOUT}s"
     except OSError as exc:
@@ -177,7 +186,6 @@ def start(targets: dict[str, Path], *, ref: Optional[dict] = None,
     A profile with a job already running is skipped. *wait* blocks until the started jobs finish (tests).
     """
     ref = ref or reference()
-    runner = runner or run_cli
     futures, started = [], []
     for name, home in targets.items():
         args = plan(status(home, ref)["status"], ref)
@@ -190,7 +198,8 @@ def start(targets: dict[str, Path], *, ref: Optional[dict] = None,
                 continue
             _jobs[name] = {"state": "running", "action": args[1], "error": "", "at": time.time()}
         started.append(name)
-        futures.append(_executor.submit(_work, name, Path(home), ref, args, runner))
+        run = runner or partial(run_cli, root=root_of(home))
+        futures.append(_executor.submit(_work, name, Path(home), ref, args, run))
     if wait:
         for future in futures:
             future.result()

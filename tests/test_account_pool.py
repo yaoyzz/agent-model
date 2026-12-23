@@ -114,6 +114,27 @@ class PoolApiTests(unittest.TestCase):
             self.assertEqual(remove('expired').status_code, 200)
         self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['good'])
 
+    def test_delete_recovered_codex_with_stale_billing_marker(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from datetime import datetime, timezone
+        provider = 'openai-codex'
+        pool = self.api.account_pool
+        auth.write_credential_pool(provider, [dict(id=key, source='manual:loopback_pkce', auth_type='oauth',
+            access_token='fixture-' + key, last_status='ok', failure_reason='billing', cooldown_kind='window')
+            for key in ('expired', 'good', 'recovered')])
+        def remove(key):
+            return self.client.post('/account-pool/delete', json=dict(provider=provider, id=key, confirm=True))
+        def fault(request, snapshot):
+            return pool._SIGN_IN if request['api_key'] == 'fixture-expired' else None
+        snap = AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+            AccountUsageWindow('Weekly', 15, None),))
+        with (patch.object(pool, '_usage_failure', side_effect=fault),
+              patch('agent.account_usage_cache.cached_account_usage', return_value=snap)):
+            self.assertEqual(remove('expired').status_code, 200)
+            self.assertEqual(remove('recovered').status_code, 200)
+            self.assertEqual(remove('good').status_code, 409)
+        self.assertEqual([r['id'] for r in auth.read_credential_pool(provider)], ['good'])
+
     def test_native_delete_never_removes_external_or_parked_credentials(self):
         provider = 'openai-codex'
         rows = [dict(id='external', source='env:UNUSED_TEST', auth_type='api_key', access_token='fixture-external'),
@@ -158,9 +179,13 @@ class PoolApiTests(unittest.TestCase):
         hooks = {}
         ctx = SimpleNamespace(register_hook=lambda name, fn: hooks.update({name: fn}))
         original = CredentialPool._available_entries
+        # The reroute worker outlives a hook call; never let it run past this isolated home.
+        rerouted = patch.object(plugin, 'reroute')
+        rerouted.start()
+        self.addCleanup(rerouted.stop)
         plugin.register(ctx)
-        self.assertEqual(set(hooks), {'on_session_open', 'on_session_start', 'post_gateway_admission',
-                                      'transform_api_error_classification'})
+        self.assertEqual(set(hooks), {'on_session_open', 'on_session_start', 'post_gateway_admission', 'on_session_end',
+                                      'on_kanban_dispatch_tick', 'transform_api_error_classification'})
         self.assertIs(CredentialPool._available_entries, original)
         self._install_companion()
         self.home.joinpath('config.yaml').write_text(
@@ -550,6 +575,131 @@ class PoolApiTests(unittest.TestCase):
                 self.assertEqual(headers['Authorization'], 'Bearer SECRET-' + headers['ChatGPT-Account-ID'])
         self.assertEqual(auth.read_credential_pool(provider), before)
 
+    def test_confirmed_weekly_reset_is_pinned_and_read_back(self):
+        import httpx
+        import threading
+        from datetime import datetime, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from uuid import UUID
+        provider, pool = 'openai-codex', self.api.account_pool
+        auth.write_credential_pool(provider, [dict(id=k, auth_type='oauth', access_token='fixture-' + k,
+            source='manual:loopback_pkce', last_status='ok') for k in ('one', 'two')])
+        before = auth.read_credential_pool(provider)
+        now = int(time.time())
+        def credit(key, seconds):
+            return dict(id=key, expires_at=datetime.fromtimestamp(now + seconds, timezone.utc).isoformat(),
+                        status='available', reset_type='codex_rate_limits', is_supported_by_plan=True)
+        credits = [credit('PRIVATE-later', 900), credit('PRIVATE-first', 600)]
+        def inventory(*a, **kw):
+            return httpx.Response(200, json={'available_count': len(credits), 'credits': credits})
+        def usage(used, deadline=now + 5000):
+            return AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+                AccountUsageWindow('Weekly', used, datetime.fromtimestamp(deadline, timezone.utc)),),
+                raw={'rate_limit': {'secondary_window': {'limit_window_seconds': 604800,
+                     'used_percent': used, 'reset_at': deadline}}})
+        start = threading.Thread.start
+        def request(**kw):
+            return self.client.post('/account-pool/reset', json={**body, **kw})
+        with (patch.object(pool, '_refresh_inventory'),
+              patch.object(threading.Thread, 'start', lambda th: th.run() if th.name == 'agent-model-resets' else start(th)),
+              patch('agent.codex_headers.codex_account_headers', side_effect=lambda t: {'ChatGPT-Account-ID': t[8:]}),
+              patch('agent.account_usage_cache.cached_account_usage', return_value=usage(75)),
+              patch('agent.account_usage.fetch_account_usage', return_value=usage(75)) as fetch,
+              patch('hermes_cli.auth.clear_codex_pool_quota_cooldowns') as clear,
+              patch('httpx.get', side_effect=inventory) as get, patch('httpx.post') as post):
+            self.client.get('/account-pool')
+            view = self.client.get('/account-pool')
+            self.assertNotIn('PRIVATE', view.text)
+            row = next(a for a in view.json()['accounts'] if a['id'] == 'one')
+            self.assertTrue(row.get('reset_offer'))
+            body = dict(provider=provider, id='one', offer=row['reset_offer'], confirm=True)
+            self.assertEqual(request(confirm=False).status_code, 400)
+            self.assertEqual(request(provider='anthropic').status_code, 400)
+            with patch.object(pool, 'management_block', return_value='Switch to default profile.'):
+                self.assertEqual(request().status_code, 409)
+            self.assertEqual(request(id='two').status_code, 409)
+            old = credits.pop()
+            self.assertEqual(request().status_code, 409)
+            credits.append(old)
+            # Recheck immediately before the POST, not only at the start.
+            with patch.object(pool, '_reset_request', wraps=pool._reset_request) as reread:
+                clock = [now]
+                original = reread._mock_wraps
+                def slow_read(key):
+                    if reread.call_count == 2:
+                        clock[0] = now + 600
+                    return original(key)
+                reread.side_effect = slow_read
+                with patch.object(time, 'time', side_effect=lambda: clock[0]):
+                    self.assertEqual(request().status_code, 409)
+                    post.assert_not_called()
+            fetch.return_value = usage(10, now + 604800)
+            self.assertEqual(request().status_code, 409, 'do not spend an old confirmation in a different week')
+            fetch.return_value = usage(0)
+            self.assertEqual(request().status_code, 409)
+            post.assert_not_called()
+            fetch.side_effect = [usage(75), usage(0)]
+            def consume(*args, **opts):
+                credits.pop()
+                return httpx.Response(200, json={'code': 'reset'})
+            post.side_effect = consume
+            res = request()
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()['verified'])
+            self.assertNotIn('PRIVATE', res.text)
+            self.assertEqual(post.call_args.args[0], 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume')
+            opts = post.call_args.kwargs
+            self.assertEqual(opts['headers']['ChatGPT-Account-ID'], 'one')
+            self.assertFalse(opts['follow_redirects'])
+            self.assertEqual(opts['json']['credit_id'], 'PRIVATE-first')
+            self.assertEqual(UUID(opts['json']['redeem_request_id']).version, 4)
+            self.assertEqual(fetch.call_args.kwargs['api_key'], 'fixture-one')
+            self.assertTrue(fetch.call_args.kwargs['read_only'])
+            clear.assert_called_once_with('fixture-one')
+            fetch.side_effect = None
+            fetch.return_value = usage(50)
+            self.assertEqual(request().status_code, 409)
+            post.assert_called_once()
+            fresh = next(a for a in self.client.get('/account-pool').json()['accounts'] if a['id'] == 'one')
+            self.assertEqual(fresh['manual_resets']['count'], 1)
+            post.side_effect = TimeoutError('PRIVATE')
+            res = request(offer=fresh['reset_offer'])
+            self.assertEqual(res.status_code, 409)
+            self.assertNotIn('PRIVATE', res.text)
+            self.assertIn('unknown', res.text)
+            self.assertIn('already submitted', request(offer=fresh['reset_offer']).text)
+            self.assertEqual(post.call_count, 2)
+            post.side_effect = None
+            post.return_value = httpx.Response(200, json={'code': 'already_redeemed'})
+            credits[:] = [credit('PRIVATE-already', 900)]
+            pool._reset_cache.clear()
+            self.client.get('/account-pool')
+            fresh = next(a for a in self.client.get('/account-pool').json()['accounts'] if a['id'] == 'one')
+            self.assertFalse(request(offer=fresh['reset_offer']).json()['verified'])
+            clear.assert_called_once_with('fixture-one')
+            self.assertEqual(auth.read_credential_pool(provider), before)
+
+    def test_reset_native_clear_retains_billing_but_recovers_only_measured_codex(self):
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        from agent.credential_pool import PooledCredential
+        from datetime import datetime, timezone
+        provider, pool = 'openai-codex', self.api.account_pool
+        auth.write_credential_pool(provider, [dict(id='cleared', auth_type='oauth', access_token='fixture-clear',
+            source='manual:loopback_pkce', last_status='exhausted', last_error_code=429,
+            failure_reason='billing', cooldown_kind='window', last_error_reset_at=time.time() + 60)])
+        self.assertEqual(auth.clear_codex_pool_quota_cooldowns('fixture-clear'), 1)
+        raw = auth.read_credential_pool(provider)[0]
+        self.assertEqual(raw.get('failure_reason'), 'billing')
+        entry = PooledCredential.from_dict(provider, raw)
+        snap = AccountUsageSnapshot(provider, 'test', datetime.now(timezone.utc), windows=(
+            AccountUsageWindow('Weekly', 15, None),))
+        with patch('agent.account_usage_cache.cached_account_usage', return_value=snap):
+            self.assertTrue(pool._backup_for_delete(entry, time.time(), set()))
+            other = PooledCredential.from_dict('anthropic', dict(raw, last_status='ok'))
+            self.assertFalse(pool._backup_for_delete(other, time.time(), set()))
+        with patch('agent.account_usage_cache.cached_account_usage', return_value=None):
+            self.assertFalse(pool._backup_for_delete(entry, time.time(), set()))
+
     def test_recovered_billing_marker_is_not_a_current_account_error(self):
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
         from datetime import datetime, timezone
@@ -674,6 +824,31 @@ class PoolApiTests(unittest.TestCase):
             self.assertEqual(fetch.call_count, 2 * len(ids) - 1)  # Honor native Retry-After.
         self.assertEqual(auth.read_credential_pool(provider), before)
 
+    def test_codex_limit_keeps_current_quota_windows_visible(self):
+        from datetime import datetime, timedelta, timezone
+        from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
+        provider = 'openai-codex'
+        auth.write_credential_pool(provider, [dict(id='seat', auth_type='oauth', access_token='fixture-key')])
+        now = datetime.now(timezone.utc)
+        session_reset = now + timedelta(hours=2)
+        week_reset = now + timedelta(days=3)
+        limit = {'allowed': False, 'limit_reached': True}
+        for session_used, week_used in [(100, 38), (20, 100), (None, 100)]:
+            windows = [AccountUsageWindow('Weekly', week_used, week_reset)]
+            if session_used is not None:
+                windows.append(AccountUsageWindow('Session', session_used, session_reset))
+            snap = AccountUsageSnapshot(provider, 'test', now, windows=tuple(windows), raw={'rate_limit': limit})
+            with (self.subTest(session_used=session_used, week_used=week_used),
+                  patch.object(self.api.account_pool, '_refresh_inventory'),
+                  patch('agent.account_usage_cache.cached_account_usage', return_value=snap)):
+                row = self.client.get('/account-pool').json()['accounts'][0]
+                self.assertEqual(row['status'], 'Rate-Limited')
+                self.assertFalse(row['in_rotation'])
+                self.assertEqual(row['session'], None if session_used is None else
+                                 {'remaining': 100 - session_used, 'reset_at': session_reset.timestamp()})
+                self.assertEqual(row['weekly'], {'remaining': 100 - week_used, 'reset_at': week_reset.timestamp()})
+                self.assertEqual(row['usage_at'], now.timestamp())
+
     def test_current_usage_denials_are_not_headroom_or_a_change_to_native_policy(self):
         from datetime import datetime, timezone
         from agent.account_usage import AccountUsageSnapshot, AccountUsageWindow
@@ -696,6 +871,9 @@ class PoolApiTests(unittest.TestCase):
                 row = res.json()['accounts'][0]
                 self.assertEqual(row['status'], status)
                 self.assertFalse(row['in_rotation'])
+                if status != 'Rate-Limited':
+                    self.assertIsNone(row['session'])
+                    self.assertIsNone(row['usage_at'])
                 self.assertTrue(pool._usable(entry, time.time(), set()))
                 self.assertEqual(pool.rank_available([entry], 'model'), [entry])
 

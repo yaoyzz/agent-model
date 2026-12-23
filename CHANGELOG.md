@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add Grok Build (formerly Cursor) API keys with optional 5-hour, weekly and monthly dollar limits, enforced before each run and shown as spend and percent used.
+- Install the Grok Build provider automatically for every agent whose rule can use it.
+- Rank API keys and logins together. When both serve a rule's default model, use the better-ranked one and keep the other as the first fallback.
+- Show Codex manual resets as `2 reset 5d 1h`, add a confirmed weekly Reset, and fix the false last-account warning on deletion.
+
 - Show a smaller agent settings button plus Plugins and Routines tabs with explicit confirmation for independent changes.
 - Widen the rule editor and put provider, model, Effort and shared Fast mode on one line when space permits.
 - Show a task override separately from the profile default when the active Kanban admission, task pin and measured route agree.

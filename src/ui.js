@@ -89,7 +89,7 @@ function createAgentModelApp(env) {
 
   // Agents whose profile does not run Agent Model still follow the rule's models, but their sessions
   // neither re-rank the shared account pool nor rotate accounts on a limit. One click per group fixes it.
-  const AM_WHY = { missing: 'not installed', outdated: 'older version', disabled: 'installed but off' }
+  const AM_WHY = { missing: 'not installed', outdated: 'older version', disabled: 'installed but off', grok: 'Grok Build not installed' }
   function AgentModelBar({ bots, busy, onEnable }) {
     const pending = bots.filter(b => b.agent_model && b.agent_model.status && b.agent_model.status !== 'active')
     if (!pending.length) return null
@@ -98,15 +98,19 @@ function createAgentModelApp(env) {
     const detail = pending.map(b => botLabel(b) + ' (' + (AM_WHY[b.agent_model.status] || b.agent_model.status) +
       (b.agent_model.job === 'failed' && b.agent_model.error ? ': ' + b.agent_model.error : '') + ')').join(', ')
     const n = pending.length
+    // Agent Model itself is on; only the provider this rule can use is missing.
+    const grok = pending.every(b => b.agent_model.status === 'grok')
+    const doing = grok ? 'Installing' : 'Enabling'
+    const what = grok ? 'Grok Build' : 'Agent Model'
     return h('div', { className: cx('bm-am', failed.length && 'bm-am--failed') },
       h('span', { className: 'bm-am-text', title: detail },
-        running ? 'Enabling Agent Model\u2026'
-          : failed.length ? 'Could not enable Agent Model for ' + failed.map(botLabel).join(', ')
-            : 'Ranking off for ' + n + (n === 1 ? ' agent' : ' agents')),
+        running ? doing + ' ' + what + '\u2026'
+          : failed.length ? 'Could not ' + (grok ? 'install ' : 'enable ') + what + ' for ' + failed.map(botLabel).join(', ')
+            : (grok ? 'Grok Build missing for ' : 'Ranking off for ') + n + (n === 1 ? ' agent' : ' agents')),
       h(Btn, {
         variant: failed.length ? 'warn' : 'primary', disabled: busy || running,
-        title: 'Install or turn on Agent Model in: ' + detail, onClick: () => onEnable(pending)
-      }, running ? 'Enabling\u2026' : (failed.length ? 'Retry' : 'Enable Agent Model')))
+        title: 'Install or turn on ' + what + ' in: ' + detail, onClick: () => onEnable(pending)
+      }, running ? doing + '\u2026' : (failed.length ? 'Retry' : grok ? 'Install Grok Build' : 'Enable Agent Model')))
   }
 
   function errorText(err) {
@@ -529,6 +533,9 @@ function createAgentModelApp(env) {
       live?.pin ? h('button', { type: 'button', className: 'bm-task-pin',
         title: 'This task has its own model. View the override and how to restore the rule.',
         onClick: () => props.onPin({ name: bot.name, ...live.pin }) }, 'Task override · ' + live.pin.task) : null),
+    bot.route_paused && !drift ? h('span', { className: 'bm-route-paused',
+      title: 'This agent\u2019s model settings were changed by hand, so it is not moved between its login and Grok Build. Use \u201CApply\u201D on the rule to resume.' },
+      'Routing paused') : null,
     drift ? h('span', {
       className: 'bm-drift',
       title: 'Out of sync: this bot\u2019s config no longer matches the rule (changed elsewhere). Use \u201CApply\u201D on the rule to re-sync.'
@@ -1445,7 +1452,7 @@ function createAgentModelApp(env) {
   const MARKS = new Map(Object.entries({
     'openai-codex': ['codex', 'OpenAI Codex'], 'openai-api': ['codex', 'OpenAI'], openai: ['codex', 'OpenAI'],
     anthropic: ['claude', 'Anthropic'], 'google-ai-ultra': ['gemini', 'Google AI Ultra'],
-    'github-copilot': ['copilot', 'GitHub Copilot'], 'xai-oauth': ['xai', 'xAI'],
+    'github-copilot': ['copilot', 'GitHub Copilot'], 'grok-build': ['xai', 'Grok Build'], 'xai-oauth': ['xai', 'xAI'],
     'kimi-coding': ['kimi', 'Kimi'], 'qwen-oauth': ['qwen', 'Qwen'],
     'opencode-zen': ['opencode', 'OpenCode Zen'], 'opencode-go': ['opencode', 'OpenCode Go']
   }))
@@ -1467,6 +1474,13 @@ function createAgentModelApp(env) {
   }
 
   // The five-second activity poll already re-renders the board. No per-row timer.
+  function timeLeft(seconds) {
+    const hours = Math.floor(seconds / 3600)
+    const minutes = Math.floor(seconds / 60) % 60
+    if (hours >= 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`
+    return hours ? `${hours}h ${minutes}m` : minutes ? `${minutes}m` : '<1m'
+  }
+
   function resetCountdown(ts, weekly) {
     const seconds = ts - Date.now() / 1000
     if (seconds <= 0) return 'Reset due'
@@ -1488,7 +1502,87 @@ function createAgentModelApp(env) {
       left !== null ? h('span', { className: 'bm-meter', role: 'progressbar', 'aria-label': name,
         'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': left },
         h('span', { style: { width: left + '%' } })) : null,
-      Number.isFinite(quota?.reset_at) ? h('small', { className: 'bm-muted' }, resetCountdown(quota.reset_at, weekly)) : null)
+      Number.isFinite(quota?.reset_at) ? h('small', { className: 'bm-muted' },
+        h('time', { dateTime: new Date(quota.reset_at * 1000).toISOString(), title: new Date(quota.reset_at * 1000).toString() },
+          resetCountdown(quota.reset_at, weekly))) : null)
+  }
+
+  const LIMITS = [['session', '5-hour'], ['weekly', 'Weekly'], ['monthly', 'Monthly']]
+  const money = usd => '$' + (Number.isInteger(usd) ? usd : usd.toFixed(2))
+
+  // Spend against a limit the user set, so it fills up as money is used.
+  function AccountSpend({ name, window: w }) {
+    const used = Math.max(0, Math.min(100, w.used_percent))
+    const ink = used <= 50 ? `color-mix(in srgb, var(--bm-warn-c) ${2 * used}%, var(--bm-ok-c))`
+      : `color-mix(in srgb, var(--bm-err-c) ${2 * (used - 50)}%, var(--bm-warn-c))`
+    const label = name + ' used'
+    return h('div', { className: 'bm-pool-quota bm-pool-spend', style: { '--ink': ink },
+      'data-level': used >= 100 ? 'empty' : used > 85 ? 'low' : 'normal' },
+      h('span', { className: 'bm-muted' }, label), h('strong', null, Math.round(used * 10) / 10 + '%'),
+      h('span', { className: 'bm-meter', role: 'progressbar', 'aria-label': label,
+        'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': used }, h('span', { style: { width: used + '%' } })),
+      h('small', { className: 'bm-muted', title: 'Priced from tokens at Grok Build list prices. Your bill can differ.' },
+        money(w.spent) + ' of ' + money(w.limit),
+        Number.isFinite(w.reset_at) ? h('time', { dateTime: new Date(w.reset_at * 1000).toISOString(),
+          title: new Date(w.reset_at * 1000).toString() }, ' · Resets in ' + timeLeft(w.reset_at - Date.now() / 1000)) : null))
+  }
+
+  function KeySpend({ row }) {
+    const set = LIMITS.filter(([id]) => row[id]?.limit > 0)
+    return h('div', { className: 'bm-pool-spends' }, set.length
+      ? set.map(([id, name]) => h(AccountSpend, { key: id, name, window: row[id] }))
+      : h('small', { className: 'bm-muted' }, 'No spending limit. Agents won’t switch to Grok Build automatically, but a rule that names it can still spend.'))
+  }
+
+  const parseLimit = text => text.trim() === '' ? null : Number(text)
+  const validLimit = text => { const n = parseLimit(text); return n === null || (Number.isFinite(n) && n > 0 && n <= 1e6) }
+
+  function LimitFields({ values, onChange }) {
+    return h(React.Fragment, null,
+      h('div', { className: 'bm-field-row bm-limit-fields' }, LIMITS.map(([id, name]) =>
+        h('label', { className: 'bm-field', key: id }, name + ' limit ($)',
+          h('input', { className: 'bm-input', type: 'number', min: 0, step: 'any', placeholder: 'No limit', 'aria-label': name + ' limit',
+            'aria-invalid': !validLimit(values[id]), value: values[id], onChange: e => onChange({ ...values, [id]: e.target.value }) })))),
+      h('p', { className: 'bm-muted' }, 'All optional. A request that would pass a limit is not sent. Agents switch to Grok Build automatically only when every key in use has a weekly or monthly limit.'))
+  }
+
+  // One dialog for a new key and for the limits of an existing one. The key lives only in this form.
+  function ApiKeyDialog({ row, onClose, onSaved }) {
+    const [name, setName] = useState('')
+    const [secret, setSecret] = useState('')
+    const [limits, setLimits] = useState(() => Object.fromEntries(LIMITS.map(([id]) => [id, row?.[id]?.limit > 0 ? String(row[id].limit) : ''])))
+    const [busy, setBusy] = useState(false)
+    const [error, setError] = useState('')
+    const valid = LIMITS.every(([id]) => validLimit(limits[id])) && (row || (name.trim() && secret.trim().length >= 16))
+    const save = async () => {
+      if (busy || !valid) return
+      setBusy(true)
+      setError('')
+      const parsed = Object.fromEntries(LIMITS.map(([id]) => [id, parseLimit(limits[id])]))
+      try {
+        if (row) await poolPost('/limits', { provider: row.provider, id: row.id, ...parsed })
+        else await poolPost('/api-key', { provider: 'grok-build', label: name.trim(), key: secret.trim(), limits: parsed })
+        onSaved()
+      } catch (e) {
+        setError(errorText(e))
+        setBusy(false)
+      }
+    }
+    return h(Modal, { title: row ? 'Spending limits' : 'Add Grok Build API key', onClose: () => { if (!busy) onClose() }, footer: [
+      h(Btn, { key: 'cancel', variant: 'ghost', disabled: busy, onClick: onClose }, 'Cancel'),
+      h(Btn, { key: 'save', variant: 'primary', disabled: busy || !valid, onClick: save },
+        busy ? (row ? 'Saving…' : 'Checking key…') : row ? 'Save limits' : 'Add key')
+    ] }, h('form', { onSubmit: e => { e.preventDefault(); save() } },
+      row ? h('p', null, h('strong', null, row.alias || row.label)) : h(React.Fragment, null,
+        h('p', null, 'Create a key in the ', h('a', { className: 'bm-link', href: 'https://grok.com/dashboard/api-keys',
+          target: '_blank', rel: 'noopener noreferrer' }, 'Grok dashboard ↗'), '. Claude, GPT and Gemini models need a Premium plan or higher and prepaid credit.'),
+        h('label', { className: 'bm-field' }, 'Name', h('input', { className: 'bm-input', 'aria-label': 'Name', maxLength: 64, autoFocus: true,
+          value: name, onChange: e => setName(e.target.value) })),
+        h('label', { className: 'bm-field' }, 'API key', h('input', { className: 'bm-input', 'aria-label': 'API key', type: 'password',
+          autoComplete: 'off', maxLength: 512, value: secret, onChange: e => setSecret(e.target.value) }))),
+      h(LimitFields, { values: limits, onChange: setLimits }),
+      error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
+      h('button', { type: 'submit', hidden: true })))
   }
 
   const accountKey = row => row.provider + ':' + row.id
@@ -1546,6 +1640,29 @@ function createAgentModelApp(env) {
       error ? h('p', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null))
   }
 
+  function ClaudeReset({ row, saved, onSave, onClose }) {
+    const date = new Date((saved?.expires_at || 0) * 1000)
+    const [count, setCount] = useState(String(saved?.count || 1))
+    const [due, setDue] = useState(saved ? new Date(+date - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '')
+    const expires = Date.parse(due) / 1000
+    const valid = Number.isSafeInteger(+count) && +count > 0 && expires > Date.now() / 1000
+    return h(Modal, { title: 'Claude limit resets', onClose, footer: [
+      h(Btn, { key: 'cancel', variant: 'ghost', onClick: onClose }, 'Cancel'),
+      saved ? h(Btn, { key: 'clear', onClick: () => onSave(null) }, 'Clear') : null,
+      h(Btn, { key: 'save', variant: 'primary', disabled: !valid,
+        onClick: () => onSave({ count: +count, expires_at: expires }) }, 'Save reminder')
+    ] },
+    h('p', null, 'Check that Claude is signed in as ', h('strong', null, row.alias || row.label),
+      '. Review the offer type and confirm any reset in Claude. This applies to Claude Code too.'),
+    h('p', null, h('a', { className: 'bm-link', href: 'https://claude.ai/settings/usage',
+      target: '_blank', rel: 'noopener noreferrer' }, 'Open Claude Settings → Usage ↗')),
+    h('p', { className: 'bm-muted' }, 'Claude reports weekly renewal, not reset offers. Optionally record the weekly offers shown there. This reminder is local to this row. Update or clear it after a reset or login change.'),
+    h('label', { className: 'bm-field' }, 'Weekly resets available',
+      h('input', { className: 'bm-input', type: 'number', min: 1, value: count, onChange: e => setCount(e.target.value) })),
+    h('label', { className: 'bm-field' }, 'Earliest offer expiry (local time)',
+      h('input', { className: 'bm-input', type: 'datetime-local', value: due, onChange: e => setDue(e.target.value) })))
+  }
+
   function AccountPool({ bots, activity, showUsage }) {
     const [hidden, setHidden] = useState(() => {
       const keys = readPreference('hiddenAccounts', [])
@@ -1563,6 +1680,7 @@ function createAgentModelApp(env) {
     const [data, setData] = useState(null)
     const [error, setError] = useState('')
     const [add, setAdd] = useState(null)
+    const [keyDialog, setKeyDialog] = useState(null)
     const [busy, setBusy] = useState(false)
     const mounted = useRef(false)
     const inflight = useRef(null)
@@ -1587,6 +1705,22 @@ function createAgentModelApp(env) {
       const timer = window.setInterval(() => { if (!document.hidden) load() }, ACCOUNT_MS)
       return () => { mounted.current = false; window.clearInterval(timer) }
     }, [load])
+    const [claudeRow, setClaudeRow] = useState(null)
+    const [reminders, setReminders] = useState(() => readPreference('claudeResetReminders', {}))
+    const saveReminder = value => {
+      const next = { ...reminders }
+      if (value) next[accountKey(claudeRow)] = value
+      else delete next[accountKey(claudeRow)]
+      savePreference('claudeResetReminders', next)
+      setReminders(next)
+      setClaudeRow(null)
+    }
+    const [resetting, setResetting] = useState(null)
+    const [resetNotice, setResetNotice] = useState('')
+    const canReset = row => row.provider === 'openai-codex' && !row.read_only && row.reset_offer &&
+      row.manual_resets?.count > 0 && row.manual_resets.expires_at > Date.now() / 1000
+    const resetValid = resetting && data?.accounts.some(row => accountKey(row) === accountKey(resetting) &&
+      canReset(row) && row.reset_offer === resetting.reset_offer)
     const [deleting, setDeleting] = useState(null)
     const [deleteError, setDeleteError] = useState('')
     const canDelete = row => !row.read_only && (row.can_delete ?? data?.management)
@@ -1603,6 +1737,17 @@ function createAgentModelApp(env) {
           setAliasError('')
           await poolPost('/alias', { ...account, alias })
           setRenaming(null)
+        } else if (operation === 'reset') {
+          try {
+            const result = await poolPost('/reset', { ...account, offer: row.reset_offer, confirm: true })
+            const message = result?.verified ? 'Weekly reset verified.'
+              : result?.outcome === 'reset' ? 'Credit redeemed. Weekly usage update not yet verified.'
+                : 'Check Codex usage before spending another credit.'
+            setResetNotice((row.alias || row.label) + ': ' + message)
+          } catch (e) {
+            setResetNotice((row.alias || row.label) + ': ' + errorText(e) + ' Check Codex before trying again.')
+          }
+          setResetting(null)
         } else if (operation === 'delete') {
           setDeleteError('')
           await poolPost('/delete', { ...account, confirm: true })
@@ -1620,6 +1765,7 @@ function createAgentModelApp(env) {
     }
     const onAdded = useCallback(() => {
       setAdd(null)
+      setKeyDialog(null)
       Promise.resolve(inflight.current).then(load)
     }, [load])
     const count = data?.accounts.filter(row => hidden.has(accountKey(row))).length
@@ -1662,8 +1808,9 @@ function createAgentModelApp(env) {
         b.inferred ? h('span', { className: 'bm-muted', title: 'Matched by the agent’s only provider login or its native Claude Code fallback, not by the session tracker.' }, ' (inferred)') : null))
     }
     // The UI can reload before the Python backend. Don't promote unverified legacy rows.
+    // An API key is metered on this machine, so its status is always current.
     const verified = row => ['Active', 'Available'].includes(row.status) &&
-      [row.session, row.weekly].some(q => Number.isFinite(q?.remaining))
+      (row.provider === 'grok-build' || [row.session, row.weekly].some(q => Number.isFinite(q?.remaining)))
     const rotating = data?.accounts.filter(row => verified(row) && row.in_rotation !== false).length
     return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Config' },
       h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Config',
@@ -1672,8 +1819,11 @@ function createAgentModelApp(env) {
           count ? h(Btn, { variant: 'ghost', 'aria-label': 'Show hidden accounts', 'aria-pressed': reveal,
             onClick: () => setReveal(!reveal) }, (reveal ? 'Hide' : 'Show') + ' hidden (' + count + ')') : null,
           h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh Account Config' }, 'Refresh'),
+          data?.can_add_key ? h(Btn, { icon: '+', disabled: busy, onClick: () => setKeyDialog({}) }, 'Add API Key') : null,
           h(Btn, { variant: 'primary', icon: '+', disabled: !data?.signin?.length || busy, onClick: () => setAdd(data.signin) }, 'Add Account'))),
       error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
+      resetNotice ? h('div', { role: 'status', className: 'bm-banner' }, resetNotice,
+        h(Btn, { variant: 'ghost', onClick: () => setResetNotice('') }, 'Dismiss')) : null,
       !data ? (error ? null : h('p', { className: 'bm-muted' }, 'Loading accounts…'))
         : !data.accounts.length ? h('p', { className: 'bm-muted' }, 'No shared credentials in the Hermes account pool.')
           : h('ol', { className: 'bm-pool-list' }, data.accounts.map(row => {
@@ -1687,7 +1837,8 @@ function createAgentModelApp(env) {
             const status = verified(row) ? (running.length || recent ? 'Active' : 'Available')
               : ['Active', 'Available'].includes(row.status) ? 'Usage unknown' : row.status
             const detail = row.health_detail || row.reason || (row.cooldown_until && 'Retry after ' + resetText(row.cooldown_until))
-            const credits = row.manual_resets
+            const isClaude = row.provider === 'anthropic' && row.login !== 'api-key'
+            const credits = row.manual_resets || (isClaude && reminders[key])
             const expiry = Number.isFinite(credits?.expires_at) && credits.expires_at > now
               ? new Date(credits.expires_at * 1000) : null
             const name = row.alias || row.label
@@ -1707,15 +1858,24 @@ function createAgentModelApp(env) {
                 detail ? h('small', { className: 'bm-muted bm-health-detail' }, detail) : null,
                 Number.isSafeInteger(credits?.count) && credits.count > 0 && Number.isFinite(expiry?.getTime())
                   ? h('small', { className: 'bm-muted bm-manual-resets' },
-                    h('strong', null, credits.count + (credits.count === 1 ? ' manual reset left' : ' manual resets left')),
-                    ' · Next expiry ', h('time', { dateTime: expiry.toISOString(), title: expiry.toString() },
-                      resetText(credits.expires_at))) : null),
-              h(AccountQuota, { quota: row.session }), h(AccountQuota, { weekly: true, quota: row.weekly }),
+                    h('strong', null, credits.count + ' reset '),
+                    h('time', { dateTime: expiry.toISOString(), title: 'Next reset credit expires ' + expiry.toString() },
+                      timeLeft(credits.expires_at - now)), !row.manual_resets ? ' · manual' : null) : null),
+              ...(row.provider === 'grok-build' ? [h(KeySpend, { key: 'spend', row })]
+                : [h(AccountQuota, { key: 'session', quota: row.session }), h(AccountQuota, { key: 'weekly', weekly: true, quota: row.weekly })]),
               h('div', { className: 'bm-pool-bots' }, recent
                 ? h('small', { className: 'bm-muted', title: 'Recent usage only. The agent and model are not confirmed.' },
                   'Session quota dropped · last 15 min')
                 : runningBots(running)),
               h('div', { className: 'bm-pool-actions' },
+                isClaude ? h(Btn, { disabled: busy, title: 'Review resets in Claude and set a reminder',
+                  'aria-label': 'Reset ' + name, onClick: () => setClaudeRow(row) }, 'Reset')
+                  : row.provider === 'openai-codex' ? h(Btn, { disabled: busy || !canReset(row),
+                  title: canReset(row) ? 'Reset weekly usage with one credit' : 'No verified weekly reset credit available',
+                  'aria-label': 'Reset ' + name,
+                  onClick: () => { setResetNotice(''); setResetting({ ...row }) } }, 'Reset') : null,
+                row.can_limit ? h(Btn, { disabled: busy, title: 'Set 5-hour, weekly and monthly dollar limits',
+                  'aria-label': 'Limits ' + name, onClick: () => setKeyDialog({ row }) }, 'Limits') : null,
                 row.read_only ? h('small', { className: 'bm-muted', title: parkNote }, 'External')
                   : h(Btn, { disabled: busy, title: parkNote || action, className: action === 'Park' ? 'bm-park' : 'bm-unpark',
                   onClick: () => parkNote ? setError(parkNote) : change(row), 'aria-label': action + ' ' + name }, action),
@@ -1739,6 +1899,22 @@ function createAgentModelApp(env) {
         h('small', { className: 'bm-muted', title: 'No reliable login match. For multiple logins, enable Account Pool tracking in the agent’s profile and wait for a completed request.' }, 'Account unconfirmed'), runningBots(unconfirmed)) : null,
       renaming ? h(RenameAccount, { row: renaming, busy, error: aliasError, onClose: () => setRenaming(null),
         onSave: alias => change(renaming, 'alias', alias) }) : null,
+      keyDialog ? h(ApiKeyDialog, { row: keyDialog.row, onClose: () => setKeyDialog(null), onSaved: onAdded }) : null,
+      claudeRow ? h(ClaudeReset, { row: claudeRow, saved: reminders[accountKey(claudeRow)],
+        onClose: () => setClaudeRow(null), onSave: saveReminder }) : null,
+      resetting ? h(Modal, {
+        title: 'Reset weekly usage?', onClose: () => { if (!busy) setResetting(null) },
+        footer: [
+          h(Btn, { key: 'cancel', variant: 'ghost', disabled: busy, onClick: () => setResetting(null) }, 'Cancel'),
+          h(Btn, { key: 'reset', variant: 'danger', disabled: busy || !resetValid,
+            onClick: () => change(resetting, 'reset') }, busy ? 'Resetting…' : 'Use 1 reset')
+        ]
+      }, h('p', null, h('strong', null, resetting.alias || resetting.label), resetting.alias ? ' · ' + resetting.label : '',
+        ' (Codex · ', resetting.id, '): spend one reset credit to restore weekly usage? Codex may also reset the session limit.'),
+      h('p', null, 'This cannot be undone. The credit expires ', resetText(resetting.manual_resets.expires_at), ' local time.'),
+      Number.isFinite(resetting.weekly?.remaining) ? h('p', null, 'Weekly quota remaining: ', resetting.weekly.remaining, '%.',
+        Number.isFinite(resetting.weekly.reset_at) ? ' Renews ' + resetText(resetting.weekly.reset_at) + '.' : null) : null,
+      !resetValid ? h('p', { role: 'alert' }, 'The login or credit changed. Close and review the account again.') : null) : null,
       deleting ? h(Modal, {
         title: 'Delete account?', onClose: () => { if (!busy) setDeleting(null) },
         footer: [
@@ -2119,7 +2295,7 @@ function createAgentModelApp(env) {
             const s = statuses[name]
             if (!s || s.job === 'running') continue
             watched.current.delete(name)
-            if (s.job === 'failed') toast('error', 'Agent Model was not enabled for ' + name + (s.error ? ': ' + s.error : ''))
+            if (s.job === 'failed') toast('error', (s.status === 'grok' ? 'Grok Build was not installed for ' : 'Agent Model was not enabled for ') + name + (s.error ? ': ' + s.error : ''))
             else if (s.status === 'active') toast('ok', 'Agent Model is on for ' + name + ' \u2014 its next session ranks models and accounts')
           }
         }).catch(() => {})
@@ -2359,6 +2535,7 @@ const AGENT_MODEL_CSS = `
 .bm-chip-name { display: flex; align-items: center; gap: 6px; font-weight: 500; min-width: 0; }
 .bm-chip-sub { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--bm-muted); min-width: 0; }
 .bm-tag { font-size: 10px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--bm-border); color: var(--bm-muted); font-weight: 400; }
+.bm-route-paused { color: var(--bm-warn-c); font-size: 11px; cursor: help; flex-shrink: 0; }
 .bm-drift { color: var(--bm-warn-c); font-size: 15px; cursor: help; flex-shrink: 0; }
 .bm-chip--usage { gap: 5px; }
 .bm-chip--usage .bm-chip-main { container-type: inline-size; }
@@ -2544,6 +2721,9 @@ const AGENT_MODEL_CSS = `
 .bm-pool-quota strong { margin-left: auto; }
 .bm-pool-quota:is([data-level="low"],[data-level="empty"]) strong { color: var(--bm-err-c); }
 .bm-pool-quota small { flex-basis: 100%; }
+.bm-pool-row > .bm-pool-spends { grid-column: span 2; display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 4px 10px; align-items: start; }
+.bm-pool-spend { display: flex; flex-wrap: wrap; align-items: center; gap: 1px 6px; min-width: 0; }
+.bm-limit-fields .bm-field, .bm-field-row.bm-limit-fields > .bm-field:first-child { flex: 1 1 110px; width: auto; }
 .bm-meter { flex: 0 0 100%; height: 4px; margin: 2px 0; border-radius: 2px; background: color-mix(in srgb, var(--bm-fg) 9%, transparent); box-shadow: inset 0 1px 0 #0001; }
 .bm-meter > span { color: var(--ink); display: block; height: 100%; position: relative; border-radius: inherit;
   background: linear-gradient(90deg, color-mix(in srgb, currentColor 85%, transparent) calc(100% - 18px), currentColor calc(100% - 3px), var(--tip)); }
@@ -2555,13 +2735,13 @@ const AGENT_MODEL_CSS = `
 .bm-pool-status[data-status="Active"] { color: var(--bm-ok-c); }
 .bm-pool-status:not([data-status="Available"]):not([data-status="Active"]):not([data-status="Parked"]) { color: var(--bm-warn-c); }
 .bm-health-detail, .bm-manual-resets { flex-basis: 100%; overflow-wrap: anywhere; }
-@container (max-width: 660px) {
+@container (max-width: 710px) {
   .bm-pool-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
   .bm-pool-row .bm-pool-actions { grid-column: 2; grid-row: 1; justify-content: flex-end; }
   .bm-pool-bots { grid-column: 1 / -1; }
   .bm-pool-row .bm-pool-bots:empty { display: none; }
 }
-@container (max-width: 300px) {
+@container (max-width: 420px) {
   .bm-pool-identity, .bm-pool-row .bm-pool-actions { grid-column: 1 / -1; grid-row: auto; }
 }
 .bm-banner { padding: 10px 12px; border-radius: 8px; border: 1px solid var(--bm-border); margin-bottom: 12px; }

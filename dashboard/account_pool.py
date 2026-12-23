@@ -5,6 +5,7 @@ management actions and owner-side lifecycle hooks may change pool state.
 """
 from __future__ import annotations
 
+from hashlib import sha256
 import importlib.util
 import json
 import math
@@ -20,6 +21,8 @@ from urllib.parse import urlsplit
 
 COMPANION = 'account-pool'
 USAGE_PROVIDERS = ('anthropic', 'openai-codex')
+GROK = 'grok-build'  # API keys metered by provider/budget.py, not by a provider quota
+RANKED_PROVIDERS = (*USAGE_PROVIDERS, GROK)
 PROVIDER = re.compile(r'[a-z0-9][a-z0-9_.:-]{0,95}\Z')
 ENTRY_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}\Z')
 FLOW_ID = re.compile(r'[a-zA-Z0-9_-]{16,128}\Z')
@@ -35,6 +38,47 @@ def home_scope(home):
         yield
     finally:
         reset_hermes_home_override(token)
+
+
+def budget():
+    """The spend ledger shipped with the Grok Build provider in this same package."""
+    path = Path(__file__).resolve().parents[1] / 'provider' / 'budget.py'
+    name = f'agent_model_budget_{path.stat().st_mtime_ns}'
+    with _LOAD_LOCK:
+        if name not in sys.modules:
+            spec = importlib.util.spec_from_file_location(name, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules[name] = module
+        return sys.modules[name]
+
+
+def ledger(root):
+    return budget().Ledger(Path(root) / 'plugin-data' / 'agent-model')
+
+
+def grok_profile():
+    """The installed, metered provider, or ``None``. Never another plugin using the same name."""
+    from providers import get_provider_profile
+    profile = get_provider_profile(GROK)
+    return profile if getattr(profile, 'strict_client', False) else None
+
+
+def _has_grok_profile():
+    try:
+        return grok_profile() is not None
+    except Exception:
+        return False
+
+
+def _grok_windows(entry):
+    """Windows that have a limit, as quota rows. Raises ``BudgetUnavailable``."""
+    from hermes_constants import get_default_hermes_root
+    key = (entry.runtime_api_key or '').strip()
+    if not key:
+        return {}
+    found = ledger(get_default_hermes_root()).windows(budget().fingerprint(key))
+    return {name: w for name, w in found.items() if w['limit'] is not None}
 
 
 _SIGNIN = ('signin_start', 'signin_step', 'signin_cancel', '_signin_methods')
@@ -165,6 +209,19 @@ def _window_key(q, now):
     return 1, -q['remaining']
 
 
+def weekly_view(weekly, monthly, now):
+    """The window that ranks an account. A monthly limit is scaled to a week so its points per hour
+    compare with real weekly windows; with both limits, the one that allows less spending wins."""
+    if not monthly or monthly.get('reset_at') is None:
+        return weekly
+    start = monthly.get('start_at')
+    weeks = (monthly['reset_at'] - start) / (7 * 86400) if start is not None else 30 / 7
+    scaled = {**monthly, 'remaining': monthly['remaining'] * weeks}
+    if not weekly:
+        return scaled
+    return max(weekly, scaled, key=lambda q: _window_key(q, now))
+
+
 def rank_accounts(accounts, now):
     """Weekly percentage points left per hour until reset; fall back to session headroom.
 
@@ -173,7 +230,7 @@ def rank_accounts(accounts, now):
     """
     def key(row):
         for group, name in enumerate(('weekly', 'session')):
-            q = row[name]
+            q = weekly_view(row[name], row.get('monthly'), now) if name == 'weekly' else row[name]
             if q is None:
                 continue
             return group, *_window_key(q, now), row['provider'], row['id']
@@ -308,6 +365,13 @@ def _usage_snapshot(entry, requests):
 
 
 def _quota_for_entry(entry, now, requests, *, model=None):
+    if entry.provider == GROK:
+        try:
+            windows = _grok_windows(entry)
+        except budget().BudgetUnavailable:
+            return None, None, now, True  # Unmetered spending is refused, so the key cannot serve.
+        return (weekly_view(windows.get('weekly'), windows.get('monthly'), now), windows.get('session'), now,
+                any(w['remaining'] <= 0 for w in windows.values()))
     snapshot, _ = _usage_snapshot(entry, requests)
     return _quotas(entry, snapshot, now, model)
 
@@ -392,7 +456,7 @@ def prioritize_shared(model=None):
     # The selecting profile's route and pool ownership, read before switching to the root.
     route = load_config_readonly().get('model') or {}
     default = route.get('default') if isinstance(route, dict) else None
-    providers = [p for p in USAGE_PROVIDERS if home == root or _borrows_shared(p)]
+    providers = [p for p in RANKED_PROVIDERS if home == root or _borrows_shared(p)]
     if not providers:
         return
     # Rank and write in the root's scope: its store, its usage slots (shared with the
@@ -415,7 +479,7 @@ def prioritize_shared(model=None):
 # Serialize snapshot, ranking and commit even when no companion is enabled.
 # A late refresh must read the order *after* any foreground write, including
 # when the fresh ranking would otherwise be a no-op against the old order.
-_priority_locks = {provider: threading.Lock() for provider in USAGE_PROVIDERS}
+_priority_locks = {provider: threading.Lock() for provider in RANKED_PROVIDERS}
 _latest_model = {}
 
 
@@ -638,6 +702,7 @@ class ClaudeLogins:
 
 _SIGN_IN = ('Sign-in required', 'Sign in again to verify this login.')
 _SUSPENDED = ('Suspended', 'The provider reports a suspended or disabled account. Contact support.')
+_RATE_LIMITED = ('Rate-Limited', None)
 _UNKNOWN = ('Unknown', 'No current account usage data.')
 _USAGE_ERROR = ('Error', 'The usage check failed. Try again later.')
 
@@ -691,7 +756,7 @@ def _diagnostics_supported(cache):
     return all(callable(getattr(cache, k, None)) for k in hooks) and all(hasattr(cache, k) for k in state)
 
 
-def _reset_expiries(payload, now):
+def _reset_credits(payload, now):
     """Only confirmed, unspent Codex credits. Never confuse quota windows with credits."""
     from datetime import datetime
 
@@ -703,47 +768,86 @@ def _reset_expiries(payload, now):
     valid = {}
     for item in payload['credits']:
         if (not isinstance(item, dict) or item.get('status') != 'available'
-                or item.get('is_supported_by_plan') is False or item.get('redeemed_at')
+                or item.get('is_supported_by_plan') is False or item.get('redeemed_at') or item.get('redeem_started_at')
                 or not isinstance(item.get('id'), str) or not item['id']):
             continue
         try:
             dt = datetime.fromisoformat(item['expires_at'].replace('Z', '+00:00'))
             if dt.tzinfo is not None and dt.timestamp() > now:
-                valid[item['id']] = dt.timestamp()
+                eligible = item.get('reset_type') == 'codex_rate_limits' and item.get('is_supported_by_plan') is True
+                valid[item['id']] = (dt.timestamp(), eligible)
         except (AttributeError, KeyError, ValueError, TypeError, OverflowError, OSError):
             continue
-    return tuple(sorted(valid.values())[:count])
+    return tuple((ts, key, eligible) for key, (ts, eligible) in sorted(valid.items(), key=lambda pair: (pair[1][0], pair[0]))[:count])
 
 
-# Independent of native quota refresh and credential health. Only keep a grant
-# fingerprint and expiry times; a denied or unavailable inventory is just blank.
+def _reset_expiries(payload, now):
+    return tuple(ts for ts, _, _ in _reset_credits(payload, now))
+
+
+_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
 _reset_lock = threading.Lock()
 _reset_cache = {}
 _reset_pending = set()
 
 
-def _manual_resets(request, now, due):
+def _reset_headers(request):
     if not request or request['provider'] != 'openai-codex':
         return None
-    from hashlib import sha256
     try:
         from agent.codex_headers import codex_account_headers
         token = request['api_key']
         headers = codex_account_headers(token)
-        if not headers.get('ChatGPT-Account-ID'):
-            return None  # Never fall back to a different workspace.
+        if token and headers.get('ChatGPT-Account-ID'):
+            return {**headers, 'Authorization': 'Bearer ' + token, 'User-Agent': 'codex-cli'}
     except (ImportError, ValueError, TypeError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
+def _read_credits(headers):
+    import httpx
+    response = httpx.get(_CREDITS_URL, headers=headers, timeout=6, follow_redirects=False)
+    if response.status_code != 200:
+        raise ValueError('Credit inventory unavailable')
+    data = response.json()
+    if (not isinstance(data, dict) or type(data.get('available_count')) is not int
+            or not isinstance(data.get('credits'), list)):
+        raise ValueError('Invalid credit inventory')
+    return _reset_credits(data, time.time())
+
+
+def _digest(*parts):
+    return sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
+
+
+def _summaries(credits):
+    # Never keep credit IDs in the cache or send them to either renderer.
+    return tuple((ts, _digest(cid) if eligible else None) for ts, cid, eligible in credits)
+
+
+def _offer(entry_id, headers, summary, week):
+    if not summary[1] or not week or week[0] <= 0 or week[1] <= time.time() + 30:
         return None
-    key = sha256(token.encode()).digest()
+    return _digest(entry_id, headers['ChatGPT-Account-ID'], summary, week[1])
+
+
+def _manual_resets(request, entry_id, now, due, snap):
+    headers = _reset_headers(request)
+    if not headers:
+        return None, None
+    key = sha256(request['api_key'].encode()).digest()
     with _reset_lock:
-        until, expiries = _reset_cache.get(key, (0, ()))
+        until, summaries = _reset_cache.get(key, (0, ()))
         clock = time.monotonic()
         if until <= clock and key not in _reset_pending:
-            due[key] = {**headers, 'Authorization': 'Bearer ' + token}
-        if until + 30 <= clock:  # Allow one poll to replace the previous summary.
-            return None
-    active = [ts for ts in expiries if ts > now]
-    return {'count': len(active), 'expires_at': active[0]} if active else None
+            due[key] = headers
+        if until + 30 <= clock:
+            return None, None
+    active = [item for item in summaries if item[0] > now]
+    if not active:
+        return None, None
+    return {'count': len(active), 'expires_at': active[0][0]}, _offer(entry_id, headers, active[0], _week(snap))
 
 
 def _refresh_resets(due):
@@ -760,11 +864,7 @@ def _refresh_resets(due):
         for key, headers in due.items():
             expiries = ()
             try:
-                import httpx
-                response = httpx.get('https://chatgpt.com/backend-api/wham/rate-limit-reset-credits',
-                                     headers=headers, timeout=6, follow_redirects=False)
-                if response.status_code == 200:
-                    expiries = _reset_expiries(response.json(), time.time())
+                expiries = _summaries(_read_credits(headers))
             except Exception:
                 pass  # Optional GET: no provider errors or account identifiers in the UI/log.
             with _reset_lock:
@@ -778,6 +878,115 @@ def _refresh_resets(due):
     except RuntimeError:
         with _reset_lock:
             _reset_pending.difference_update(due)
+
+
+def _reset_request(entry_id):
+    from agent.credential_pool import PooledCredential
+    from hermes_cli.auth import read_credential_pool
+    provider = 'openai-codex'
+    rows = [r for r in read_credential_pool(provider) if r.get('id') == entry_id]
+    if len(rows) != 1:
+        return None
+    entry = PooledCredential.from_dict(provider, rows[0])
+    if entry.last_status in ('dead', 'suspended') or entry.last_error_reason == 'parked':
+        return None
+    return _usage_snapshot(entry, [])[1]  # Enforces OAuth and official endpoints.
+
+
+def _live_week(request):
+    from agent.account_usage import fetch_account_usage
+    return _week(fetch_account_usage(**request, read_only=True))
+
+
+def _week(snap):
+    if not snap or snap.unavailable_reason or not isinstance(snap.raw, dict) or snap.raw.get('error'):
+        return None
+    limit = snap.raw.get('rate_limit')
+    if not isinstance(limit, dict):
+        return None
+    for key in ('primary_window', 'secondary_window'):
+        window = limit.get(key)
+        if not isinstance(window, dict) or window.get('limit_window_seconds') != 604800:
+            continue
+        deadline, used = number(window.get('reset_at')), number(window.get('used_percent'))
+        if deadline and deadline > time.time() and used is not None and 0 <= used <= 100:
+            return used, deadline
+    return None
+
+
+def reset_weekly(root, entry_id, offer, directory):
+    """Consume only the reviewed credit. Never substitute a new credit or retry a POST."""
+    import httpx
+    import uuid
+    from hermes_cli.auth import clear_codex_pool_quota_cooldowns
+
+    if management_block(root):
+        return 'restricted'
+    request = _reset_request(entry_id)
+    headers = _reset_headers(request)
+    if not headers:
+        return 'changed'
+    key = sha256(request['api_key'].encode()).digest()
+    with _reset_lock:
+        if key in _reset_pending:
+            return 'busy'
+        _reset_pending.add(key)
+        _reset_cache.pop(key, None)
+    summaries = ()
+    try:
+        week = _live_week(request)
+        if not week or week[0] <= 0:
+            return 'no_week'
+        credits = _read_credits(headers)
+        summaries = _summaries(credits)
+        if not credits or _offer(entry_id, headers, summaries[0], week) != offer:
+            return 'changed'
+        expiry, credit_id, _ = credits[0]
+        if _reset_request(entry_id) != request or expiry <= time.time():
+            return 'changed'
+        # Cross-process, single-attempt receipt. Even a lost HTTP reply must not
+        # let another window (or a restart) submit a new UUID for this credit.
+        directory.mkdir(parents=True, exist_ok=True)
+        receipt = directory / (_digest(credit_id) + '.json')
+        attempt = str(uuid.uuid4())
+        try:
+            with receipt.open('x', encoding='utf-8') as file:
+                json.dump({'request': attempt, 'expires_at': expiry}, file)
+        except FileExistsError:
+            return 'attempted'
+        summaries = ()
+        code = None
+        try:
+            # Don't race natural renewal or expiry while the provider processes the request.
+            if min(expiry, week[1]) <= time.time() + 30:
+                receipt.unlink()
+                return 'changed'
+            response = httpx.post(_CREDITS_URL + '/consume', headers=headers, timeout=15,
+                                  follow_redirects=False, json={'credit_id': credit_id, 'redeem_request_id': attempt})
+            code = response.json().get('code') if response.status_code == 200 else None
+            if code not in ('reset', 'already_redeemed', 'no_credit', 'nothing_to_reset'):
+                return 'unconfirmed'
+            _write_json(receipt, {'request': attempt, 'expires_at': expiry, 'outcome': code})
+            if code in ('no_credit', 'nothing_to_reset'):
+                receipt.unlink()
+                return code
+            if code == 'reset':
+                clear_codex_pool_quota_cooldowns(request['api_key'])
+            after = _live_week(request)
+            remaining = _read_credits(headers)
+            summaries = _summaries(remaining)
+            verified = (code == 'reset' and after is not None and after[0] < week[0]
+                        and all(c[1] != credit_id for c in remaining))
+            return {'outcome': code, 'verified': verified}
+        except Exception:
+            if code in ('reset', 'already_redeemed'):
+                return {'outcome': code, 'verified': False}
+            return 'unconfirmed'
+    finally:
+        with _reset_lock:
+            if summaries:
+                _reset_cache[key] = (time.monotonic() + 120, summaries)
+            _reset_pending.discard(key)
 
 
 def _refresh_inventory(requests):
@@ -831,7 +1040,7 @@ def _usage_failure(request, snap):
         limit = raw.get('rate_limit')
         if isinstance(limit, dict):
             if limit.get('limit_reached') is True:
-                return 'Rate-Limited', None
+                return _RATE_LIMITED
             if limit.get('allowed') is False:
                 return 'Error', 'The provider reports that usage is not allowed.'
     from agent import account_usage_cache as cache
@@ -858,9 +1067,14 @@ def _account_health(entry, parked, until, now, quota_limit, measured, bots, fail
     code = entry.last_error_code
     # Hermes can retain the previous quota classification after marking a login OK.
     # account_limit() maps spent usage windows to 'billing' for rotation. Ignore
-    # that tag for display only; never relax the last-login deletion guard.
+    # that tag for a deletion backup only with fresh, positive quota evidence.
     reason = entry.extra.get('failure_reason')
     if entry.last_status == 'ok' and (reason == 'rate_limit' or (reason == 'billing' and not for_delete)):
+        reason = None
+    # Native Codex quota clearing sets last_status to None but leaves old extras.
+    if (entry.provider == 'openai-codex' and entry.last_status in (None, 'ok')
+            and not (code or entry.last_error_message or entry.last_error_reason)
+            and measured and not failure and reason in ('rate_limit', 'billing')):
         reason = None
     signals = (entry.last_error_reason, entry.last_error_message, reason)
     diagnosis = _diagnosis(code, *signals)
@@ -931,12 +1145,22 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                     continue
                 borrowed = provider == 'anthropic' and detached is not None
                 entry = detached if borrowed else PooledCredential.from_dict(provider, raw)
-                request = None
+                snap = request = monthly = None
+                metered = provider == GROK
                 try:
                     entry = claude.hydrate(entry, raw, homes or (root,))
                     snap, request = _usage_snapshot(entry, requests)
                     failure = _usage_failure(request, snap)
-                    weekly, session, fetched, quota_limit = _quotas(entry, snap if not failure else None, now)
+                    # Codex reports spent limits in a successful usage response. Keep its
+                    # current windows for display without clearing the rotation block.
+                    show_quota = not failure or (provider == 'openai-codex' and failure == _RATE_LIMITED)
+                    weekly, session, fetched, quota_limit = _quotas(entry, snap if show_quota else None, now)
+                    if metered:
+                        failure = None
+                        windows = _grok_windows(entry)
+                        weekly, session, monthly = (windows.get(k) for k in ('weekly', 'session', 'monthly'))
+                        fetched = now
+                        quota_limit = any(w['remaining'] <= 0 for w in windows.values())
                 except (ImportError, ValueError, TypeError, OSError, RuntimeError, AttributeError):
                     weekly, session, fetched, quota_limit = None, None, None, False
                     failure = _USAGE_ERROR
@@ -944,7 +1168,10 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 bots = active.get(key, [])
                 until = _exhausted_until(entry)
                 status, reason = _account_health(entry, key in parked, until, now, quota_limit,
-                                                 weekly or session, bots, failure)
+                                                 weekly or session or metered, bots, failure)
+                if metered and quota_limit and status == 'Rate-Limited':
+                    spent = [k for k, w in windows.items() if w['remaining'] <= 0]
+                    reason = 'Your ' + ' and '.join({'session': '5-hour'}.get(k, k) for k in spent) + ' limit is reached.'
                 label = str(entry.label or entry.id)
                 # Tracker labels are not unique IDs. Suppress both totals on a
                 # collision instead of charging the same calls to two accounts.
@@ -956,6 +1183,11 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                 secrets = (entry.access_token, entry.refresh_token, entry.agent_key)
                 if privacy and '@' in label or any(s and s in label for s in secrets):
                     label = entry.id
+                resets = offer = None
+                if block is None and entry.last_status != 'dead':
+                    resets, offer = _manual_resets(request, entry.id, now, reset_due, snap)
+                if status not in ('Active', 'Available', 'Rate-Limited', 'Unknown'):
+                    offer = None
                 rows.append({'id': entry.id, 'provider': provider, 'label': label[:128], '_priority': entry.priority,
                              'login': 'oauth' if entry.auth_type == 'oauth' else 'api-key',
                              'read_only': borrowed,
@@ -963,9 +1195,9 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                                  api is not None or _independent_login(entry, parked)),
                              'in_rotation': status in ('Available', 'Active'),
                              'status': status, 'reason': reason, 'health_detail': reason,
-                             'weekly': weekly, 'session': session,
-                             'manual_resets': _manual_resets(request, now, reset_due)
-                             if block is None and entry.last_status != 'dead' else None,
+                             'weekly': weekly, 'session': session, 'monthly': monthly,
+                             'can_limit': metered and block is None,
+                             'manual_resets': resets, 'reset_offer': offer,
                              'cooldown_until': until if status == 'Rate-Limited' and until and until > now else None,
                              'usage_at': fetched, 'bots': bots, 'tokens': usage})
                 matched[tracker_key] = rows[-1]
@@ -984,8 +1216,21 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
         row.pop('_priority')
     return {'accounts': accounts, 'rotation': rotation, 'management': managed,
             'can_park': managed,
+            'can_add_key': block is None and _has_grok_profile(),
             'management_note': None if managed else block or 'Enable Account Pool 4.x in the default profile and refresh.',
             'signin': signin_options(api) if managed and supports_signin(api) else []}
+
+
+def standings(root, homes=()):
+    """Inventory rows plus the weekly window each account is ranked by. Read-only."""
+    now = time.time()
+    rows = inventory(root, [], None, 'Read-only.', homes=homes)['accounts']
+    return [{**row, 'ranked_week': weekly_view(row['weekly'], row.get('monthly'), now)} for row in rows]
+
+
+def has_api_key():
+    from hermes_cli.auth import read_credential_pool
+    return any(isinstance(r, dict) for r in read_credential_pool(GROK))
 
 
 # ---- park / unpark -------------------------------------------------------------------------------
@@ -1018,6 +1263,111 @@ def _usable(entry, now, parked):
         return not _quota_for_entry(entry, now, [])[3]
     except (ImportError, ValueError, TypeError, OSError):
         return True
+
+
+def _pooled_keys():
+    from hermes_cli.auth import read_credential_pool
+    keys = (r.get('access_token') for r in read_credential_pool(GROK) if isinstance(r, dict))
+    return {key.strip() for key in keys if isinstance(key, str) and key.strip()}
+
+
+def pooled_key(entry_id):
+    from hermes_cli.auth import read_credential_pool
+    row = next((r for r in read_credential_pool(GROK) if isinstance(r, dict) and r.get('id') == entry_id), {})
+    return str(row.get('access_token') or '').strip() or None
+
+
+def share_keys(homes, keys):
+    """Drop the copies of shared *keys* that profiles hold, so those profiles read the shared pool again.
+
+    Hermes copies the whole pool into a profile when a key hits a limit there. The copy keeps its own
+    cooldown and hides later changes to the shared pool. Keys that exist only in a profile stay.
+    """
+    from agent.credential_pool import _profile_owns_pool_provider
+    from hermes_cli.auth import _auth_store_lock, read_credential_pool, write_credential_pool
+    for home in homes:
+        with home_scope(home):
+            if not (Path(home) / 'auth.json').is_file() or not _profile_owns_pool_provider(GROK):
+                continue
+            with _auth_store_lock():
+                rows = [r for r in read_credential_pool(GROK) if isinstance(r, dict)]
+                copies = [r for r in rows if str(r.get('access_token') or '').strip() in keys]
+                if copies:
+                    write_credential_pool(GROK, [r for r in rows if r not in copies],
+                                          removed_ids=[r.get('id') for r in copies])
+
+
+def sweep_keys(root, homes):
+    """Undo what an agent that was running during a change wrote back from memory: a deleted key, or
+    the cooldown of a limit that has since been raised. Cheap when nothing was ever deleted or limited."""
+    book = ledger(root)
+    if not book.path.is_file():
+        return
+    retired, mark = book.retired(), budget().fingerprint
+    with home_scope(root):
+        shared = _pooled_keys()
+    gone = {key for key in shared if mark(key) in retired}
+    if gone:
+        share_keys([root], gone)
+    for home in homes:
+        if home == root or not (Path(home) / 'auth.json').is_file():
+            continue
+        with home_scope(home):
+            from agent.credential_pool import _profile_owns_pool_provider
+            from hermes_cli.auth import read_credential_pool
+            rows = read_credential_pool(GROK) if _profile_owns_pool_provider(GROK) else []
+        stale = set()
+        for row in rows:
+            key = str(row.get('access_token') or '').strip() if isinstance(row, dict) else ''
+            if key and (mark(key) in retired or (
+                    key in shared and row.get('last_error_reason') == 'grok_limit_reached'
+                    and all(w['remaining'] is None or w['remaining'] > 0 for w in book.windows(mark(key)).values()))):
+                stale.add(key)
+        if stale:
+            share_keys([home], stale)
+
+
+def add_api_key(root, label, key, limits, homes=()):
+    """Verify, then store one Grok Build key in the shared pool. Limits are saved first, so the key
+    is never usable without them. Returns an error code or ``None``."""
+    from uuid import uuid4
+
+    from agent.credential_pool import PooledCredential, load_pool
+    from hermes_cli.auth import read_credential_pool
+
+    profile = grok_profile()
+    if profile is None:
+        return 'no-provider'
+    if any((r.get('access_token') or '').strip() == key for r in read_credential_pool(GROK) if isinstance(r, dict)):
+        return 'duplicate'
+    if not profile.fetch_models(api_key=key, timeout=30):
+        return 'rejected'
+    ledger(root).set_limits(budget().fingerprint(key), limits)
+    ledger(root).retire(budget().fingerprint(key), False)
+    entry_id = uuid4().hex[:6]
+    load_pool(GROK).add_entry(PooledCredential(
+        provider=GROK, id=entry_id, label=label, auth_type='api_key', priority=0, source='manual',
+        access_token=key, base_url=profile.base_url))
+    share_keys([h for h in homes if h != root], _pooled_keys())
+    return None if any(r.get('id') == entry_id for r in read_credential_pool(GROK)) else 'conflict'
+
+
+def set_api_limits(root, entry_id, limits, homes=()):
+    """Change one key's limits and lift the cooldown our own limit caused, never a provider's."""
+    from agent.credential_pool import PooledCredential, load_pool
+    from hermes_cli.auth import read_credential_pool
+
+    raw = next((r for r in read_credential_pool(GROK) if isinstance(r, dict) and r.get('id') == entry_id), None)
+    if raw is None:
+        return 'missing'
+    entry = PooledCredential.from_dict(GROK, raw)
+    if not (entry.runtime_api_key or '').strip():
+        return 'missing'
+    ledger(root).set_limits(budget().fingerprint(entry.runtime_api_key), limits)
+    if entry.last_status == 'exhausted' and entry.last_error_reason == 'grok_limit_reached':
+        load_pool(GROK).reset_status(entry_id)
+    share_keys([h for h in homes if h != root], {entry.runtime_api_key.strip()})
+    return None
 
 
 def _codex_aliases(entry, entries):
@@ -1053,7 +1403,9 @@ def _backup_for_delete(entry, now, parked):
         return False
     snap, request = _usage_snapshot(entry, [])
     failure = _usage_failure(request, snap)
-    status, _ = _account_health(entry, False, None, now, False, False, [], failure, for_delete=True)
+    weekly, session, _, exhausted = _quotas(entry, snap, now)
+    measured = not failure and bool(weekly or session)
+    status, _ = _account_health(entry, False, None, now, exhausted, measured, [], failure, for_delete=True)
     return status not in ('Sign-in required', 'Suspended', 'Rate-Limited', 'Error')
 
 
@@ -1078,7 +1430,7 @@ def delete_independent_login(root, provider, entry_id):
         if not _independent_login(target, parked):
             return 'restricted'
         now = time.time()
-        if _usable(target, now, parked) and not any(
+        if provider != GROK and _usable(target, now, parked) and not any(
                 e.id != entry_id and _backup_for_delete(e, now, parked) for e in entries):
             return 'last'
         keep = [r for r in raw if r['id'] != entry_id]
@@ -1110,7 +1462,7 @@ def delete_account(api, provider, entry_id, held_path):
             aliases = _codex_aliases(entry, entries)
             targets = aliases | {entry_id}
             now = time.time()
-            if any(e.id in targets and _usable(e, now, listed) for e in entries) and not any(
+            if provider != GROK and any(e.id in targets and _usable(e, now, listed) for e in entries) and not any(
                     e.id not in targets and _backup_for_delete(e, now, listed) for e in entries):
                 return 'last'
             # Suppress only an actual seed source, never every manual login.

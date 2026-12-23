@@ -34,6 +34,8 @@ Routes
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.util
 import json
 import logging
@@ -111,6 +113,8 @@ core = _load_core()
 account_pool = _load_core("account_pool.py")
 profile_enable = _load_core("profile_enable.py")
 agent_editor = _load_core("agent_editor.py")
+routing = _load_core("routing.py")
+grok_ready = _load_core("grok_ready.py")
 
 
 # --------------------------------------------------------------------------------------------
@@ -410,6 +414,7 @@ def _fetch_catalog(provider: str) -> Optional[list[str]]:
         stamp = time.time() if ids else time.time() - CATALOG_TTL + CATALOG_FAIL_TTL
         _catalog_cache[provider.lower()] = (stamp, ids or None)
         _catalog_inflight.pop(provider.lower(), None)
+    _save_route_catalog(provider.lower(), ids)
     return ids or None
 
 
@@ -560,8 +565,9 @@ def _state(data: Optional[dict] = None, *, wait: bool = False) -> dict:
     if wait:
         _providers()
         _warm_catalogs(_routes_of(data, bots), CATALOG_WAIT)
-    state = core.build_state(data, bots, _read_cfg, _health)
+    state = core.build_state(data, bots, _read_cfg, _health, _follows_rule)
     _annotate_agent_model(state["bots"], {b["name"]: Path(b["path"]) for b in bots})
+    _annotate_paused(state["bots"], {b["name"]: b for b in bots})
     state["data_dir"] = str(store.data_dir)
     state["backend_version"] = PLUGIN_VERSION
     with _catalog_lock:
@@ -569,19 +575,271 @@ def _state(data: Optional[dict] = None, *, wait: bool = False) -> dict:
     return state
 
 
+def _annotate_paused(bots: list[dict], by_name: dict) -> None:
+    """Mark agents whose route was changed by hand while there is a key to rank: they are not moved."""
+    try:
+        with account_pool.home_scope(_hermes_root()):
+            if not account_pool.has_api_key():
+                return
+    except (Exception, SystemExit):
+        return
+    for bot in bots:
+        if bot.get("rule_id"):
+            try:
+                bot["route_paused"] = not _untouched(bot["name"], _read_cfg(by_name[bot["name"]]))
+            except Exception as exc:
+                log.debug("agent-model: route state of %s unavailable (%s)", bot["name"], type(exc).__name__)
+
+
 def _annotate_agent_model(bots: list[dict], homes: dict[str, Path]) -> None:
     """Add each bot's Agent Model status (see ``profile_enable``); read-only, never fails the board."""
-    ref = profile_enable.reference()
+    ref, need = profile_enable.reference(), _needs_grok()
     for bot in bots:
         home = homes.get(bot["name"])
         try:
-            bot["agent_model"] = profile_enable.describe(bot["name"], home, ref) if home else None
+            bot["agent_model"] = _describe_agent_model(bot["name"], home, ref, need) if home else None
         except Exception as exc:
             log.debug("agent-model: plugin status of %s unavailable: %s", bot["name"], exc)
             bot["agent_model"] = None
 
 
-def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: str) -> list[dict]:
+def _needs_grok() -> set[str]:
+    """Agents whose rule names Grok Build, or whose model a saved Grok Build key can also serve."""
+    def uses(route):
+        return route.get("provider") == routing.GROK
+    try:
+        with account_pool.home_scope(_hermes_root()):
+            catalogs = _route_catalogs() if account_pool.has_api_key() else {}
+    except (Exception, SystemExit):
+        catalogs = {}
+    need = set()
+    for rule in _store().load()["rules"]:
+        primary = rule.get("primary") or {}
+        routes = [primary, *core.rule_fallbacks(rule)]
+        if any(map(uses, routes)) or (primary.get("model") and any(map(uses, routing.twins(primary, catalogs)))):
+            need.update(rule["bots"])
+    return need
+
+
+def _prepare_grok(names) -> list[str]:
+    """Install the provider for those of *names* that need it, then let the ranking use it."""
+    homes, need = _profile_homes()[0], _needs_grok()
+    targets = {n: homes[n] for n in names if n in need and n in homes}
+    return grok_ready.ensure(targets, _data_dir(), lambda: reroute_agents(force=True)) if targets else []
+
+
+def _describe_agent_model(name: str, home: Path, ref: dict, need: set[str]) -> dict:
+    """Agent Model's status in one profile; ``grok`` when only the Grok Build provider is missing."""
+    out = profile_enable.describe(name, home, ref)
+    if out["status"] == "active" and name in need and not grok_ready.is_ready(home):
+        job = grok_ready.job(name) or {}
+        out = {**out, "status": "grok", **({"job": job["state"], "error": job["error"]} if job else {})}
+    return out
+
+
+_ROUTE_CATALOGS = "route-catalogs.json"
+REROUTE_SECONDS = 60
+_reroute_lock = threading.Lock()
+_rerouted_at = 0.0
+
+
+def _route_catalogs() -> dict:
+    """Last live model list per routable provider. Session hooks read this file, never the network."""
+    try:
+        data = json.loads((_data_dir() / _ROUTE_CATALOGS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {p: [str(m) for m in ids] for p, ids in data.items() if isinstance(ids, list)} if isinstance(data, dict) else {}
+
+
+def _save_route_catalog(provider: str, ids: list[str]) -> None:
+    if provider not in routing.PROVIDERS or not ids:
+        return
+    with _catalog_lock:
+        data = _route_catalogs()
+        if data.get(provider) == ids:
+            return
+        try:
+            core._atomic_write_json(_data_dir() / _ROUTE_CATALOGS, {**data, provider: ids})
+        except OSError as exc:
+            log.debug("agent-model: could not save the %s catalog: %s", provider, exc)
+
+
+def _bot_catalogs(bot: dict, catalogs: dict) -> dict:
+    """Drop Grok Build for a profile that has not installed the provider: it could not run there."""
+    if (Path(bot["path"]) / "plugins" / routing.GROK / "plugin.yaml").is_file():
+        return catalogs
+    return {p: ids for p, ids in catalogs.items() if p != routing.GROK}
+
+
+def _standings() -> Optional[list[dict]]:
+    """Ranked accounts, empty when there is no API key to weigh against the logins, ``None`` when unknown."""
+    try:
+        root = _hermes_root()
+        with account_pool.home_scope(root):
+            if not account_pool.has_api_key():
+                return []
+        return account_pool.standings(root, _profile_homes()[0].values())
+    except (Exception, SystemExit) as exc:
+        log.debug("agent-model: account ranking unavailable (%s)", type(exc).__name__)
+        return None
+
+
+def _follows_rule(bot: dict, cfg: dict, rule: dict) -> bool:
+    # A model already in the config stays recognisable after a provider stops listing it.
+    catalogs = dict(_bot_catalogs(bot, _route_catalogs()))
+    for route in (core.route_from_model_block(cfg.get("model")), *core.routes_from_fallback(cfg.get("fallback_model"))):
+        if route and route["provider"] in routing.PROVIDERS:
+            catalogs[route["provider"]] = [route["model"], *catalogs.get(route["provider"], [])]
+    return routing.follows(cfg, rule, catalogs, core.config_matches_rule)
+
+
+_ENDPOINT_FIELDS = (*core.ROUTE_BOUND_KEYS, *core.ENDPOINT_KEY_POINTER_KEYS, *core.ENDPOINT_CREDENTIAL_KEYS)
+_route_owner = threading.local()
+
+
+@contextlib.contextmanager
+def _route_lock():
+    """One writer of agent routes across processes. SQLite releases it even if the process dies."""
+    if getattr(_route_owner, "held", False):
+        yield
+        return
+    path, db = _data_dir() / "routes" / "lock.db", None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(path, timeout=15, isolation_level=None)
+        db.execute("BEGIN IMMEDIATE")
+    except (OSError, sqlite3.Error) as exc:  # Applying a rule matters more than the rare overlap.
+        log.warning("agent-model: agent routes are not locked (%s)", type(exc).__name__)
+    _route_owner.held = True
+    try:
+        yield
+    finally:
+        _route_owner.held = False
+        if db is not None:
+            db.close()
+
+
+def _route_digest(cfg: dict) -> str:
+    """Fingerprint of an agent's route. Config values can hold credentials, so only this is stored."""
+    model = cfg.get("model")
+    if isinstance(model, dict):
+        model = {"model": model.get("default") or model.get("model"), "provider": model.get("provider"),
+                 **{k: model[k] for k in _ENDPOINT_FIELDS if model.get(k)}}
+    blocks = [model, cfg.get("fallback_model") or None, cfg.get("fallback_providers") or None]
+    return hashlib.sha256(json.dumps(blocks, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _route_record(name: str) -> Path:
+    return _data_dir() / "routes" / f"{name}.json"
+
+
+def _untouched(name: str, cfg: dict) -> bool:
+    """Whether the agent's route is still what this plugin last wrote."""
+    try:
+        record = json.loads(_route_record(name).read_text(encoding="utf-8"))
+        accepted = record["accepted"] if "accepted" in record else [_route_digest(record)]  # first format
+        return _route_digest(cfg) in accepted
+    except FileNotFoundError:
+        # Assigned before routes were recorded: anything beyond a plain provider and model is the user's.
+        block, fallbacks = cfg.get("model"), cfg.get("fallback_model")
+        fallbacks = fallbacks if isinstance(fallbacks, list) else [fallbacks] if fallbacks else []
+        return (isinstance(block, dict) and not any(block.get(k) for k in _ENDPOINT_FIELDS)
+                and all(isinstance(f, dict) and set(f) <= {"provider", "model"} for f in fallbacks))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _record_route(name: str, *accepted: str) -> None:
+    try:
+        _route_record(name).parent.mkdir(parents=True, exist_ok=True)
+        core._atomic_write_json(_route_record(name), {"accepted": list(accepted)})
+    except OSError as exc:
+        log.debug("agent-model: could not record the route of %s: %s", name, exc)
+
+
+def _settle_route(name: str, cfg: dict) -> None:
+    _record_route(name, _route_digest(cfg))
+
+
+def _routed(rule: dict, bot: dict, cfg: dict, standings: Optional[list[dict]]) -> dict:
+    if not standings:
+        return rule
+    current = (core.route_from_model_block(cfg.get("model")) or {}).get("provider")
+    return routing.routed(rule, standings, _bot_catalogs(bot, _route_catalogs()), now=time.time(), current=current)
+
+
+def reroute_agents(*, force: bool = False) -> list[str]:
+    """Point agents that follow a rule at its best-ranked provider.
+
+    Called from session and dispatch hooks. Returns the agents whose config changed. An agent whose
+    model, endpoint or fallbacks were changed by hand is left alone until a rule is applied again.
+    """
+    global _rerouted_at
+    with _reroute_lock:
+        if not force and time.monotonic() - _rerouted_at < REROUTE_SECONDS:
+            return []
+        _rerouted_at = time.monotonic()
+        try:
+            account_pool.sweep_keys(_hermes_root(), _profile_homes()[0].values())
+        except (Exception, SystemExit) as exc:
+            log.debug("agent-model: key clean-up skipped (%s)", type(exc).__name__)
+        standings = _standings()
+        if standings is None:
+            return []
+        with core.RuleStore._lock, _route_lock():  # The same order as a rule edit.
+            return _reroute(standings)
+
+
+def _uses_grok(cfg: dict) -> bool:
+    routes = (core.route_from_model_block(cfg.get("model")), *core.routes_from_fallback(cfg.get("fallback_model")))
+    return any(r and r["provider"] == routing.GROK for r in routes)
+
+
+def _release_routes(rule: Optional[dict], names) -> None:
+    """Put agents that leave *rule* back on the provider it names; nothing would move them off the key later."""
+    bots, leaving = _bots_by_name(), []
+    with _route_lock():
+        for name in names if rule else ():
+            try:
+                cfg = _read_cfg(bots[name])
+                if _uses_grok(cfg) and _untouched(name, cfg) and _follows_rule(bots[name], cfg, rule):
+                    leaving.append(name)
+            except Exception as exc:
+                log.debug("agent-model: route of %s not released (%s)", name, type(exc).__name__)
+        _apply_rule(rule, leaving, bots, "left its rule", [])
+
+
+def _reroute(standings: list[dict]) -> list[str]:
+    bots, changed = _bots_by_name(), []
+    for rule in _store().load()["rules"]:
+        names = []
+        for name in rule["bots"]:
+            try:
+                cfg = _read_cfg(bots[name]) if name in bots else None
+                # Without a key only agents still on Grok Build have anywhere to go.
+                if (cfg and (standings or _uses_grok(cfg)) and _untouched(name, cfg)
+                        and _follows_rule(bots[name], cfg, rule)):
+                    names.append(name)
+            except Exception as exc:
+                log.debug("agent-model: skipped routing %s (%s)", name, type(exc).__name__)
+        results = _apply_rule(rule, names, bots, "account ranking changed", standings)
+        changed += [r["bot"] for r in results if r["changed"]]
+    return changed
+
+
+def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: str,
+                standings: Optional[list[dict]] = None) -> list[dict]:
+    if not bot_names:
+        return []
+    if standings is None:
+        standings = _standings()
+    with _route_lock():
+        return _write_routes(rule, bot_names, bots_by_name, reason, standings)
+
+
+def _write_routes(rule: dict, bot_names: list[str], bots_by_name: dict, reason: str,
+                  standings: Optional[list[dict]]) -> list[dict]:
     results = []
     for name in bot_names:
         bot = bots_by_name.get(name)
@@ -590,13 +848,17 @@ def _apply_rule(rule: dict, bot_names: list[str], bots_by_name: dict, reason: st
             continue
         try:
             raw = _read_cfg(bot)
-            new = core.apply_rule_to_config(raw, rule)
+            new = core.apply_rule_to_config(raw, _routed(rule, bot, raw, standings))
             if not core.config_updates(raw, new):
+                _settle_route(name, new)
                 results.append({"bot": name, "changed": False, "error": ""})
                 continue
             efforts = core.rule_efforts(rule.get("primary"), core.rule_fallbacks(rule))
             core.append_backup(_data_dir(), name, raw, reason, efforts, rule.get("compaction", "default"))
+            # Recorded first: dying between the two writes must not make our own change look like yours.
+            _record_route(name, _route_digest(new), *([_route_digest(raw)] if _untouched(name, raw) else []))
             _write_cfg(_config_path(bot), raw, new)
+            _settle_route(name, new)
             results.append({"bot": name, "changed": True, "error": ""})
         except Exception as exc:
             log.warning("agent-model: applying rule %s to %s failed: %s", rule.get("id"), name, exc)
@@ -997,6 +1259,90 @@ _PARK_ERRORS = {
 }
 
 
+@router.post('/account-pool/reset')
+def reset_weekly(body: dict = Body(...)):
+    entry_id, offer = body.get('id'), body.get('offer')
+    if (body.get('provider') != 'openai-codex' or body.get('confirm') is not True
+            or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
+            or not isinstance(offer, str) or not re.fullmatch('[0-9a-f]{64}', offer)):
+        raise HTTPException(400, 'Choose a Codex login and confirm one reset credit.')
+    root = _hermes_root()
+    block = account_pool.management_block(root)
+    if block:
+        raise HTTPException(409, block)
+    try:
+        result = account_pool.reset_weekly(root, entry_id, offer, _data_dir() / 'reset-receipts')
+    except Exception:
+        raise HTTPException(503, 'Could not verify the account or credit. Check Codex usage before retrying.') from None
+    if isinstance(result, dict):
+        return result
+    errors = {
+        'busy': 'Account refresh or reset in progress. Refresh Account Config.',
+        'no_week': 'No current weekly usage could be verified. No credit was spent.',
+        'no_credit': 'Codex reports no credit available.',
+        'nothing_to_reset': 'Codex reports nothing to reset. No credit was spent.',
+        'attempted': 'This credit was already submitted. Check Codex usage before continuing.',
+        'unconfirmed': 'Reset outcome unknown. Check Codex usage before spending another credit.',
+    }
+    raise HTTPException(409, errors.get(result, 'Login or reset credit changed. Refresh Account Config.'))
+
+
+_KEY_ERRORS = {
+    'no-provider': (503, 'Install and enable the Grok Build provider in the default profile first.'),
+    'duplicate': (409, 'This API key is already in Account Config.'),
+    'rejected': (400, 'Grok Build did not accept this key or returned no models. Nothing was saved.'),
+    'missing': (404, 'Account no longer exists.'),
+}
+
+
+def _limits(raw):
+    try:
+        return account_pool.budget().clean_limits(raw if isinstance(raw, dict) else {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+def _change_key(action):
+    root = _hermes_root()
+    block = account_pool.management_block(root)
+    if block:
+        raise HTTPException(409, block)
+    try:
+        error = action(root)
+    except (Exception, SystemExit) as exc:  # never relay text that could hold the key
+        log.warning('agent-model: Grok Build key change failed (%s)', type(exc).__name__)
+        raise HTTPException(409, 'Could not save the change. Refresh Account Config before retrying.') from None
+    if error:
+        raise HTTPException(*_KEY_ERRORS.get(error, (409, 'Account changed. Refresh Account Config.')))
+    return {'ok': True}
+
+
+@router.post('/account-pool/api-key')
+def add_api_key(body: dict = Body(...)):
+    label, key = body.get('label'), body.get('key')
+    if (body.get('provider') != account_pool.GROK
+            or not isinstance(key, str) or not re.fullmatch(r'[\x21-\x7e]{16,512}', key.strip())
+            or not isinstance(label, str) or not 0 < len(label.strip()) <= 64 or not label.isprintable()
+            or key.strip() in label):
+        raise HTTPException(400, 'Enter a name and a valid Grok Build API key.')
+    limits = _limits(body.get('limits'))
+    result = _change_key(lambda root: account_pool.add_api_key(
+        root, label.strip(), key.strip(), limits, _profile_homes()[0].values()))
+    _prepare_grok(_profile_homes()[0])  # Rules that can now use the key.
+    return result
+
+
+@router.post('/account-pool/limits')
+def set_api_limits(body: dict = Body(...)):
+    entry_id = body.get('id')
+    if (body.get('provider') != account_pool.GROK or not isinstance(entry_id, str)
+            or not account_pool.ENTRY_ID.fullmatch(entry_id)):
+        raise HTTPException(400, 'Choose a Grok Build API key.')
+    limits = _limits({k: body.get(k) for k in ('session', 'weekly', 'monthly')})
+    return _change_key(lambda root: account_pool.set_api_limits(
+        root, entry_id, limits, _profile_homes()[0].values()))
+
+
 @router.post('/account-pool/delete')
 def delete_account(body: dict = Body(...)):
     provider, entry_id = body.get('provider'), body.get('id')
@@ -1010,10 +1356,14 @@ def delete_account(body: dict = Body(...)):
         raise HTTPException(409, block)
     api = _pool_backend()
     try:
+        shared = account_pool.pooled_key(entry_id) if provider == account_pool.GROK else None
         if api is None:
             error = account_pool.delete_independent_login(root, provider, entry_id)
         else:
             error = account_pool.delete_account(api, provider, entry_id, _pool_files()[0])
+        if shared and not error:
+            account_pool.ledger(root).retire(account_pool.budget().fingerprint(shared))
+            account_pool.share_keys([h for h in _profile_homes()[0].values() if h != root], {shared})
     except (Exception, SystemExit):
         raise HTTPException(409, 'Could not verify account removal. Refresh the pool before retrying.') from None
     if error:
@@ -1197,6 +1547,7 @@ def update_rule(rule_id: str, body: dict = Body(...)):
         applied = []
         if patch.keys() & {"primary", "fallbacks", "compaction", "service_tier"} and rule["bots"]:
             applied = _apply_rule(rule, list(rule["bots"]), _bots_by_name(), f"rule {rule['name']} edited")
+            _prepare_grok(rule["bots"])
         return _mutation_response(data, applied)
 
 
@@ -1205,11 +1556,13 @@ def delete_rule(rule_id: str):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
+        rule = next((r for r in data["rules"] if r["id"] == rule_id), None)
         try:
             store.delete(data, rule_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="rule not found")
         store.save(data)
+        _release_routes(rule, rule["bots"])
         return _mutation_response(data)
 
 
@@ -1223,6 +1576,7 @@ def apply_rule(rule_id: str):
         except KeyError:
             raise HTTPException(status_code=404, detail="rule not found")
         applied = _apply_rule(rule, list(rule["bots"]), _bots_by_name(), f"rule {rule['name']} re-applied")
+        _prepare_grok(rule["bots"])
         return _mutation_response(data, applied)
 
 
@@ -1237,19 +1591,23 @@ def assign_bot(body: dict = Body(...)):
     store = _store()
     with core.RuleStore._lock:
         data = store.load()
+        left = store.rule_of_bot(data, bot)
         try:
             target = store.assign(data, bot, rule_id, index if isinstance(index, int) else None)
         except KeyError:
             raise HTTPException(status_code=404, detail="rule not found")
         store.save(data)
         applied = _apply_rule(target, [bot], bots, f"assigned to rule {target['name']}") if target else []
+        if not target:
+            _release_routes(left, [bot])
+        _prepare_grok([bot])
         return _mutation_response(data, applied)
 
 
 def _agent_model_statuses(names: Optional[list[str]] = None) -> dict:
     homes, _ = _profile_homes()
-    ref = profile_enable.reference()
-    return {name: profile_enable.describe(name, home, ref) for name, home in homes.items()
+    ref, need = profile_enable.reference(), _needs_grok()
+    return {name: _describe_agent_model(name, home, ref, need) for name, home in homes.items()
             if names is None or name in names}
 
 
@@ -1271,6 +1629,7 @@ def enable_agent_model(body: dict = Body(...)):
     if unknown:
         raise HTTPException(status_code=404, detail="unknown bot: " + ", ".join(unknown))
     started = profile_enable.start({n: homes[n] for n in dict.fromkeys(names)})
+    started += [n for n in _prepare_grok(names) if n not in started]
     return {"started": started, "bots": _agent_model_statuses(names)}
 
 
