@@ -70,6 +70,7 @@ function makeBackend() {
     if (path === '/activity') return backend.activity()
     if (path === '/usage/all') return backend.usage()
     if (path === '/account-pool') return backend.accounts()
+    if (path === '/account-pool/key-options') return { providers: backend.keys || [] }
     if (path === '/account-pool/alias') return backend.alias(body)
     if (path === '/account-pool/delete') return backend.remove(body)
     if (path === '/account-pool/reset') return backend.reset(body)
@@ -100,6 +101,7 @@ function makeBackend() {
       return { state: state(), applied: [] }
     }
     if (path.startsWith('/catalog')) {
+      if (backend.catalog) return backend.catalog(path)
       const q = new URLSearchParams(path.split('?')[1] || '')
       const models = { anthropic: ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-4-8'], 'openai-codex': ['gpt-6.2-sol', 'gpt-6-luna'] }[q.get('provider')] || []
       return {
@@ -365,7 +367,8 @@ async function exercise(Page, backend) {
   // Provider defaults to the signed-in default provider.
   await waitFor(() => inputs[1].value === 'openai-codex', 'default provider')
   assert.equal(inputs.length, 3, 'a new rule has NO fallback by default (name + provider + model only)')
-  assert.match(modal.textContent, /None\. Bots on this rule will have no fallback/)
+  assert.equal(modal.querySelector('.bm-fb-help, .bm-fb'), null, 'no description or fallback fields until added')
+  assert.ok(backend.calls.some(c => c.path === '/account-pool/key-options'))
 
   // Provider dropdown: signed-in first, with ALL options even though one is already selected.
   const listItems = () => [...document.querySelectorAll('.bm-combo-list .bm-combo-opt')].map(o => o.querySelector('.bm-combo-main').textContent)
@@ -586,6 +589,69 @@ async function mount(t, backend, { usage = false } = {}) {
   }
   return container
 }
+
+test('saved fields survive an incomplete catalog and repeated editor opens', async t => {
+  const backend = makeBackend()
+  backend.catalog = path => path.includes('?') ? { models: 'pending' } : { providers: 'pending' }
+  backend.check = () => new Promise(() => {})
+  const page = await mount(t, backend)
+  for (let i = 0; i < 2; i++) {
+    await act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
+    await act(async () => new Promise(resolve => setTimeout(resolve, 330)))
+    assert.deepEqual([...page.querySelectorAll('.bm-route input')].map(x => x.value),
+      [OPUS.provider, OPUS.model, OLD.provider, OLD.model])
+    await act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === 'Cancel').click())
+  }
+})
+
+test('rule settings share one row without model help paragraphs', async t => {
+  const page = await mount(t, makeBackend())
+  await act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
+  await waitFor(() => page.querySelector('.bm-speed-select'), 'Fast control')
+  const row = page.querySelector('.bm-modal input').closest('.bm-field').parentElement
+  assert.ok(row.querySelector('[aria-label="Context compaction"]') && row.tagName !== 'FORM')
+  assert.equal(page.querySelector('.bm-chain p'), null)
+  assert.equal(page.querySelectorAll('.bm-model-options button[title]').length, 0)
+})
+
+test('API key choice is scoped to each model, confirmed, and persists after reopening', async t => {
+  const backend = makeBackend()
+  backend.keys = [
+    { provider: 'grok-build', alias: 'Paid', models: [OPUS.model, 'gpt-5-4'] },
+    { provider: 'lab', alias: 'Lab key', models: [OLD.model] },
+    { provider: 'other', alias: 'Wrong model', models: [OPUS.model + '-fast'] }
+  ]
+  const page = await mount(t, backend)
+  const edit = () => act(async () => card(page, 'Smart').querySelector('[title="Edit rule"]').click())
+  const buttons = () => [...page.querySelectorAll('button[aria-label="API key"]')]
+  const click = text => act(async () => [...page.querySelectorAll('.bm-modal button')].find(b => b.textContent === text).click())
+  await edit()
+  assert.equal(buttons().length, 2)
+  for (const button of buttons()) {
+    assert.equal(button.textContent, '+ API key')
+    assert.match(button.closest('.bm-route').textContent, /\+ API key.*\+ Custom base URL.*Grok Build/)
+  }
+  assert.deepEqual((await menuOptions(buttons()[0])).map(o => o.textContent), ['Grok Build', 'Account only'])
+  await closeMenu(buttons()[0])
+  assert.deepEqual((await menuOptions(buttons()[1])).map(o => o.textContent), ['Grok Build', 'Lab key', 'Account only'])
+  await choose(buttons()[1], 'grok-build')
+  await click('Save rule')
+  assert.ok(!backend.calls.some(c => c.method === 'PATCH'))
+  assert.match(page.querySelector('.bm-modal').textContent, /Fallback 1.*Grok Build/)
+  await click('Confirm model change')
+  const patch = backend.calls.find(c => c.method === 'PATCH').body
+  assert.deepEqual(patch.fallbacks, [{ ...OLD, api_provider: 'grok-build' }])
+  assert.ok(!patch.primary)
+  await edit()
+  assert.equal(await menuValue(buttons()[1]), 'grok-build')
+  await choose(buttons()[1], 'off')
+  assert.equal(await menuValue(buttons()[1]), 'off')
+  await act(async () => setValue(page.querySelector('.bm-fb [aria-label="Model"]'), 'not-listed'))
+  assert.equal(await menuValue(buttons()[1]), 'off', 'model edit must not restore paid routing')
+  assert.doesNotMatch(page.querySelector('.bm-fb').textContent, /Grok Build/)
+  await click('Cancel')
+  assert.equal(backend.calls.filter(c => c.method === 'PATCH').length, 1)
+})
 
 test('rule rename sends no stale routes and changing Opus to Sonnet needs confirmation', async t => {
   const backend = makeBackend()

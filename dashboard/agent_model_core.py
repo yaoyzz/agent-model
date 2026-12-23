@@ -90,6 +90,12 @@ def clean_route(raw: Any, field: str, *, required: bool) -> Optional[dict]:
     route = {"provider": provider, "model": model}
     if base_url:
         route["base_url"] = base_url.rstrip("/")
+    # Rule metadata only. apply_primary and _fallback_dict project just native fields.
+    if "api_provider" in raw:
+        api = _clean_str(raw["api_provider"], f"{field}.api_provider", required=True)
+        if (base_url and api != "off") or api == provider or not re.fullmatch(r"[a-z0-9][a-z0-9_.:-]{0,95}", api):
+            raise ValueError(f"{field}: choose a different API provider without a custom endpoint")
+        route["api_provider"] = api
     effort = clean_effort(raw.get("reasoning_effort"), f"{field}.reasoning_effort")
     if effort:
         route["reasoning_effort"] = effort

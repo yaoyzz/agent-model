@@ -216,6 +216,7 @@ function createAgentModelApp(env) {
     if (!provider && !model) return null
     const out = { provider, model }
     if ((r.base_url || '').trim()) out.base_url = r.base_url.trim()
+    if (r.api_provider) out.api_provider = r.api_provider
     if (EFFORTS.indexOf(r.reasoning_effort) >= 0) out.reasoning_effort = r.reasoning_effort
     return out
   }
@@ -783,7 +784,8 @@ function createAgentModelApp(env) {
       setLoading(true)
       const t = setTimeout(() => {
         request('/catalog?provider=' + encodeURIComponent(p)).then(res => {
-          const next = { models: res.models || [], info: res.model_info || {} }
+          if (!Array.isArray(res?.models)) return
+          const next = { models: res.models.filter(m => typeof m === 'string'), info: res.model_info || {} }
           if (next.models.length) modelCache.set(p, next)
           if (alive) setEntry(next)
         }).catch(() => { /* suggestions are optional */ })
@@ -982,7 +984,7 @@ function createAgentModelApp(env) {
   // against an older backend that returns Hermes' raw order.
   function orderProviders(providers) {
     const seen = new Set()
-    const rows = providers.filter(p => p && p.id && !seen.has(p.id) && seen.add(p.id))
+    const rows = providers.filter(p => typeof p?.id === 'string' && p.id && !seen.has(p.id) && seen.add(p.id))
     const rank = p => (signedInOf(p) ? 0 : 2) + (isCustom(p.id) ? 1 : 0) - (p.default ? 0.5 : 0)
     return rows.map((p, i) => [p, i]).sort((a, b) => (rank(a[0]) - rank(b[0])) || (a[1] - b[1])).map(x => x[0])
   }
@@ -1018,6 +1020,34 @@ function createAgentModelApp(env) {
     })
   }
 
+  // Mirror routing._name: account spelling and API spelling may differ, but
+  // a more expensive -fast variant must never match the standard model.
+  const modelSlug = s => s.split('@')[0].trim().toLowerCase().split('/').pop().replaceAll('.', '-')
+  const keyLabel = (provider, keys) => MARKS.get(provider)?.[1] || keys?.find(k => k.provider === provider)?.alias || provider
+  function KeyChoice({ value, keys, set, showUrl, reveal }) {
+    const selected = value.api_provider
+    const linked = selected && selected !== 'off'
+    const slug = modelSlug(value.model)
+    const matches = (keys || []).filter(k => !value.base_url && slug && value.provider &&
+      k.models.some(m => !m.includes('@') && modelSlug(m) === slug))
+    const available = matches.filter(k => k.provider !== value.provider)
+    const options = available.map(k => ({ value: k.provider, label: keyLabel(k.provider, keys) }))
+    if (options.length || selected) options.push({ value: 'off', label: 'Account only' })
+    const empty = !keys ? 'Checking API keys…' : value.base_url ? 'Custom endpoint' : !slug || !value.provider
+      ? 'Choose a model first' : 'No compatible API keys in Account Config'
+    const label = linked ? keyLabel(selected, keys) : ''
+    let note = matches.length ? 'Detected: ' + matches.map(k => keyLabel(k.provider, keys)).join(', ') : ''
+    if (linked) note = label + (keys && !available.some(k => k.provider === selected) ? ' · unavailable' : ' · linked')
+    else if (selected === 'off') note = note ? 'Account only · ' + note : 'Account only'
+    else if (keys?.failed) note = 'Could not check API keys'
+    return h('div', { className: 'bm-route-actions' },
+      h(Select, { label: 'API key', minWidth: 255, value: selected || '', buttonClass: 'bm-link',
+        options: options.length ? options : [{ value: '', label: keys?.failed ? note : empty }],
+        onChange: api_provider => set({ api_provider }) }, '+ API key'),
+      !showUrl ? h('button', { type: 'button', className: 'bm-link', onClick: reveal }, '+ Custom base URL') : null,
+      note ? h('span', { className: linked ? 'bm-tag' : 'bm-muted' }, note) : null)
+  }
+
   function RouteFields(props) {
     const { value, onChange, providers, required } = props
     const catalog = useCatalog(value.provider)
@@ -1031,7 +1061,10 @@ function createAgentModelApp(env) {
     const [showUrl, setShowUrl] = useState(Boolean(value.base_url) || isCustom(value.provider))
     const set = patch => {
       const next = { ...value, ...patch }
-      if (!sameModel(next, value) || next.base_url !== value.base_url) next.reasoning_effort = ''
+      if (!sameModel(next, value) || next.base_url !== value.base_url) {
+        next.reasoning_effort = ''
+        if (next.api_provider) next.api_provider = 'off'
+      }
       onChange(next)
     }
     const pOpts = useMemo(() => providerOptions(providers), [providers])
@@ -1067,7 +1100,6 @@ function createAgentModelApp(env) {
             className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
             value: value.reasoning_effort || '',
             options: [{ value: '', label: 'Default', hint: 'bot setting' }].concat(levels.map(l => ({ value: l, label: EFFORT_LABEL[l] || l }))),
-            title: 'Effort for this model. Default keeps the bot\u2019s own setting.',
             label: 'Effort',
             minWidth: 150,
             onChange: v => set({ reasoning_effort: v })
@@ -1075,6 +1107,7 @@ function createAgentModelApp(env) {
           h('span', { className: 'bm-ellipsis' }, value.reasoning_effort ? (EFFORT_LABEL[value.reasoning_effort] || value.reasoning_effort) : 'Default'),
           h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE'))) : null,
         check.fast ? h(FastField, { tier: props.tier, onChange: props.setTier }) : null) : null),
+      h(KeyChoice, { value, keys: props.apiKeys, set, showUrl, reveal: () => setShowUrl(true) }),
       showUrl
         ? h('label', { className: 'bm-field' },
             h('span', null, 'Base URL (custom endpoints only)'),
@@ -1082,7 +1115,7 @@ function createAgentModelApp(env) {
               className: 'bm-input', value: value.base_url || '', placeholder: 'https://\u2026/v1', spellCheck: false,
               onChange: e => set({ base_url: e.target.value })
             }))
-        : h('button', { type: 'button', className: 'bm-link', onClick: () => setShowUrl(true) }, '+ Custom base URL'),
+        : null,
       h('div', { className: 'bm-check' },
         check.state === 'checking' ? h('span', { className: 'bm-muted' }, 'Checking model\u2026') : null,
         check.state === 'failed' ? h('span', { className: 'bm-muted' }, 'Could not check: ' + check.error) : null,
@@ -1090,7 +1123,7 @@ function createAgentModelApp(env) {
         check.state === 'done' && health && health.status === 'unknown' ? h('span', { className: 'bm-muted' }, 'Not verifiable for this provider') : null,
         check.state === 'done' && health && (health.status === 'warning' || health.status === 'error')
           ? h('div', { className: cx('bm-issue', health.status === 'error' && 'bm-issue--error') },
-              h(WarningSign, { health, compact: true }), ' ', health.issues.map(i => i.message).join(' '))
+              h(WarningSign, { health, compact: true }), ' ', (health.issues || []).map(i => i.message).join(' '))
           : null))
   }
 
@@ -1104,7 +1137,7 @@ function createAgentModelApp(env) {
     return h('div', { className: 'bm-field bm-fast-field' },
       h('span', null, 'Fast mode · shared'),
       h(Select, { className: 'bm-effort-wrap', buttonClass: 'bm-input bm-speed-select bm-fast-supported',
-        label: 'Fast mode', title: 'Shared by all compatible models in this rule. Fast may cost more.',
+        label: 'Fast mode',
         options: SPEED, value: tier, onChange },
       h('span', { className: 'bm-ellipsis' }, SPEED.find(o => o.value === tier)?.label),
       h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')))
@@ -1136,6 +1169,16 @@ function createAgentModelApp(env) {
     const fallbacks = chain.slice(1)
     const dragKey = useRef(null)
     const [dropAt, setDropAt] = useState(null)  // {k, after} while a model is dragged over another
+    const [apiKeys, setApiKeys] = useState(null)  // one lookup per editor, independent of model checks
+    useEffect(() => {
+      let alive = true
+      request('/account-pool/key-options').then(res => {
+        if (!Array.isArray(res?.providers)) throw new Error('Invalid API key list')
+        if (alive) setApiKeys(res.providers.filter(k => typeof k?.provider === 'string' &&
+          Array.isArray(k.models) && k.models.every(m => typeof m === 'string')))
+      }).catch(() => { if (alive) setApiKeys(Object.assign([], { failed: true })) })
+      return () => { alive = false }
+    }, [])
     const [providers, setProviders] = useState(providerCache ? providerCache.providers : [])
     const [saving, setSaving] = useState(false)
     const [err, setErr] = useState('')
@@ -1230,7 +1273,7 @@ function createAgentModelApp(env) {
         h('div', { className: 'bm-fb-head' },
           h('span', { className: 'bm-fb-title' }, title),
           chain.length > 1 ? tools(i) : null),
-        h(RouteFields, { value: r, tier, setTier, reportFast, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
+        h(RouteFields, { value: r, apiKeys, tier, setTier, reportFast, onChange: v => setAt(i, v), providers, idPrefix: 'bm-route-' + r._k, required: true }))
     }
     const tools = i => h('span', { className: 'bm-fb-tools' },
       h(Btn, { variant: 'ghost', className: 'bm-icon-btn', disabled: i === 0, title: i === 1 ? 'Make this the default model' : 'Try this one earlier', 'aria-label': i === 1 ? 'Make fallback 1 the default model' : 'Move ' + (i ? 'fallback ' + i : 'default model') + ' up', onClick: () => moveAt(i, -1) }, '\u2191'),
@@ -1241,7 +1284,7 @@ function createAgentModelApp(env) {
       if (providerCache) { applyDefault(providerCache.defaultProvider); return }
       let alive = true
       request('/catalog').then(res => {
-        if (!res.providers || !res.providers.length) return
+        if (!Array.isArray(res?.providers) || !res.providers.length) return
         providerCache = { providers: res.providers, defaultProvider: res.default_provider || '' }
         if (!alive) return
         setProviders(providerCache.providers)
@@ -1262,8 +1305,10 @@ function createAgentModelApp(env) {
     const changes = []
     for (let i = 0; i < Math.max(original.length, proposed.length); i++) {
       const a = original[i], b = proposed[i]
-      if (!sameModel(a, b) || a?.base_url !== b?.base_url) {
-        changes.push((i ? 'Fallback ' + i : 'Default') + ': ' + (a ? routeText(a) : 'None') + ' → ' + (b ? routeText(b) : 'None'))
+      if (!sameModel(a, b) || a?.base_url !== b?.base_url || a?.api_provider !== b?.api_provider) {
+        const describe = r => !r ? 'None' : routeText(r) + (!r.api_provider ? '' : r.api_provider === 'off'
+          ? ' · Account only' : ' + API key: ' + keyLabel(r.api_provider, apiKeys))
+        changes.push((i ? 'Fallback ' + i : 'Default') + ': ' + describe(a) + ' → ' + describe(b))
       }
     }
     const save = () => {
@@ -1302,28 +1347,25 @@ function createAgentModelApp(env) {
       ]
     },
     h('form', { onSubmit: e => { e.preventDefault(); save() } },
-      h('label', { className: 'bm-field' },
-        h('span', null, 'Rule name'),
-        h('input', { className: 'bm-input', value: name, maxLength: 64, autoFocus: true, placeholder: 'e.g. Fast & cheap', onChange: e => setName(e.target.value) })),
-      h('div', { className: 'bm-field' },
-        h('span', null, 'Context compaction'),
-        h(Select, {
-          className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
-          label: 'Context compaction', options: COMPACTION, value: compaction, onChange: setCompaction
-        }, h('span', null, COMPACTION.find(o => o.value === compaction)?.label || 'Keep agent setting'),
-        h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')),
-        compaction === 'provider' ? h('small', null, 'Uses native compaction where supported. Otherwise Hermes handles it.') : null),
+      h('div', { className: 'bm-rule-settings' },
+        h('label', { className: 'bm-field' },
+          h('span', null, 'Rule name'),
+          h('input', { className: 'bm-input', value: name, maxLength: 64, autoFocus: true, placeholder: 'e.g. Fast & cheap', onChange: e => setName(e.target.value) })),
+        h('div', { className: 'bm-field' },
+          h('span', null, 'Context compaction'),
+          h(Select, {
+            className: 'bm-effort-wrap', buttonClass: 'bm-input bm-effort-select',
+            label: 'Context compaction', options: COMPACTION, value: compaction, onChange: setCompaction
+          }, h('span', null, COMPACTION.find(o => o.value === compaction)?.label || 'Keep agent setting'),
+          h('span', { className: 'bm-select-caret', 'aria-hidden': true }, '\u25BE')),
+          compaction === 'provider' ? h('small', null, 'Uses native compaction where supported. Otherwise Hermes handles it.') : null)),
       // One keyed list, so React keeps each model's fields (and its check) as it changes role.
       h('fieldset', Object.assign({ className: cx('bm-fieldset', 'bm-chain', dropAt && dropAt.k === '__end' && 'bm-fieldset--drop') }, sectionDrop),
         h('legend', null, 'Models'),
-        fastRoutes.size ? h('p', { className: 'bm-muted bm-fb-help' }, 'Fast mode is shared across compatible models and may cost more. Effort is set per model.')
-          : tier !== 'default' ? h(FastField, { tier, onChange: setTier }) : null,
+        !fastRoutes.size && tier !== 'default' ? h(FastField, { tier, onChange: setTier }) : null,
         [routeItem(chain[0], 0),
           h('div', { key: '__help', className: 'bm-chain-sep' },
-            h('div', { className: 'bm-chain-sep-title' }, 'Fallback models'),
-            h('p', { className: 'bm-muted bm-fb-help' }, fallbacks.length
-              ? 'When a model fails, the agent tries the next one in this order. Drag any model by its blank space to reorder; drop one above the default to make it the default.'
-              : 'None. Bots on this rule will have no fallback model (any existing fallback is removed).'))]
+            h('div', { className: 'bm-chain-sep-title' }, 'Fallback models'))]
           .concat(fallbacks.map((r, j) => routeItem(r, j + 1)), [
             h('button', { key: '__add', type: 'button', className: 'bm-link bm-add-fb', onClick: addFallback }, fallbacks.length ? '+ Add another fallback model' : '+ Add fallback model')])),
       err ? h('div', { className: 'bm-banner bm-banner--error' }, err) : null,
@@ -1886,7 +1928,7 @@ function createAgentModelApp(env) {
             const eye = (masked ? 'Show ' : 'Hide ') + name
             const action = row.status === 'Parked' ? 'Unpark' : 'Park'
             const parkNote = row.read_only ? 'This login is supplied by Claude Code, not managed by the shared pool.'
-              : (data.can_park ?? data.management) ? '' : data.management_note || 'Enable Account Pool 4.x in the default profile and refresh.'
+              : (data.can_park ?? data.management) ? '' : data.management_note || 'Parking is unavailable for this profile.'
             return h('li', { className: 'bm-pool-row', key },
               h('div', { className: 'bm-pool-identity' }, h(ProviderMark, { provider: row.provider }),
                 h('button', { type: 'button', className: 'bm-pool-name', disabled: busy, 'aria-label': 'Rename ' + name,
@@ -2654,7 +2696,7 @@ const AGENT_MODEL_CSS = `
 .bm-fb-title { font-size: 12px; font-weight: 600; }
 .bm-fb-tools { display: flex; gap: 2px; }
 .bm-icon-btn { height: 24px; min-width: 24px; padding: 0 6px; justify-content: center; }
-.bm-fb-help { margin: 0 0 6px; font-size: 12px; }
+.bm-rule-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 0 14px; }
 .bm-add-fb { margin-top: 6px; }
 .bm-plus { font-size: 22px; line-height: 1; color: var(--bm-accent); }
 .bm-btn { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--bm-border); background: transparent; color: var(--bm-fg); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
@@ -2697,19 +2739,23 @@ const AGENT_MODEL_CSS = `
 .bm-field > span { font-weight: 500; }
 .bm-field-row { display: flex; gap: 10px; }
 .bm-field-row > .bm-field:first-child { width: 24%; flex-shrink: 0; }
-.bm-route { container-type: inline-size; }
-@container (max-width: 660px) {
-  .bm-field-row { flex-wrap: wrap; }
-  .bm-field-row > .bm-field:first-child { width: 38%; }
-  .bm-model-options { flex: 1 1 100%; min-width: 0; }
-  .bm-model-options .bm-field { width: auto; flex: 1; }
-  .bm-model-options .bm-fast-field { flex: 1.4; }
-}
+/* Avoid intrinsic size containment on the editor's controls: a shrink-to-fit host
+   must measure the fields, not just the section titles. Wrap by available space. */
+.bm-route .bm-field-row { flex-wrap: wrap; }
+.bm-route .bm-field-row > .bm-field:first-child { width: clamp(100px, 24%, 200px); }
+.bm-route .bm-field--grow { flex: 1 1 min(46%, 225px); }
+.bm-route .bm-model-options { flex: 1 1 min-content; min-width: min(100%, 284px); }
+.bm-route .bm-model-options .bm-field { flex: 1; width: auto; }
+.bm-route .bm-model-options .bm-fast-field { flex: 1.4; }
+.bm-fieldset { min-inline-size: 0; }
 .bm-field--grow { flex: 1; }
 .bm-fieldset { border: 1px solid var(--bm-border); border-radius: 8px; padding: 8px 12px 10px; margin: 0 0 12px; }
 .bm-fieldset legend { padding: 0 4px; font-weight: 600; font-size: 12px; }
 .bm-check-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
-.bm-route { display: flex; flex-direction: column; }
+.bm-modal--rule .bm-route { display: flex; flex-direction: column; min-width: 0; width: 100%; }
+.bm-route-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 16px; font-size: 12px; overflow-wrap: anywhere; }
+.bm-route-actions .bm-link { align-self: auto; }
+.bm-route-actions .bm-tag { max-width: 100%; white-space: normal; }
 .bm-check { min-height: 18px; font-size: 12px; margin-top: 6px; }
 .bm-overlay { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: start center; background: rgba(0,0,0,.45); padding: max(20px, 8vh) 20px 20px; overflow: auto; }
 .bm-modal { width: min(440px, 100%); max-height: calc(100vh - max(20px, 8vh) - 20px); display: flex; flex-direction: column; background: var(--bm-elev); color: var(--bm-fg); border: 1px solid var(--bm-border); border-radius: 12px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }

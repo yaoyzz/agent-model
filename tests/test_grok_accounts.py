@@ -62,6 +62,65 @@ class GrokHome(unittest.TestCase):
         book.settle(book.admit(self.pool.budget().fingerprint(KEY), 'x'), cost=usd)
 
 class GrokAccountTests(GrokHome):
+    def test_key_options_require_actual_pool_and_listed_models(self):
+        url = '/account-pool/key-options'
+        self.assertEqual(self.client.get(url).json(), {'providers': []})
+        self.add()
+        view = self.client.get(url)
+        self.assertNotIn(KEY, view.text)
+        self.assertEqual(view.json()['providers'], [{'provider': GROK, 'models': self.models, 'alias': 'Work'}])
+        # Discovery alone must not put a previously unlinked model onto paid credit.
+        self.assertNotIn(GROK, self.api._route_catalogs())
+        self.assertEqual(self.api._route_catalogs()['api:' + GROK], self.models)
+        # Hermes may pick either key. Never advertise a model only one of them lists.
+        self.add(key=KEY + 'two', label='Other')
+        with patch.object(self.pool, 'grok_profile', return_value=SimpleNamespace(
+                base_url='https://api.cursor.com', fetch_models=lambda api_key, **kw: self.models if api_key == KEY else ['grok-4.7'])):
+            self.assertEqual(self.client.get(url).json()['providers'][0]['models'], ['grok-4.7'])
+        invalid = {'provider': 'anthropic', 'model': 'unlisted', 'api_provider': GROK}
+        self.assertEqual(self.client.post('/rules', json={'name': 'bad', 'primary': invalid}).status_code, 400)
+
+    def test_linked_fallback_cannot_be_promoted_after_key_removal(self):
+        self.add()
+        self.client.get('/account-pool/key-options')
+        link = dict(provider='anthropic', model='claude-opus-5-6', api_provider=GROK)
+        primary = dict(provider='openai-codex', model='gpt-6.2-sol')
+        res = self.client.post('/rules', json={'name': 'A', 'primary': primary, 'fallbacks': [link]})
+        path = '/rules/' + res.json()['state']['rules'][0]['id']
+        with patch.object(self.api, '_api_rows', return_value={}):
+            self.assertEqual(self.client.patch(path, json={'name': 'B'}).status_code, 200)
+            res = self.client.patch(path, json={'primary': link, 'fallbacks': [primary]})
+            self.assertEqual(res.status_code, 400)
+
+    def test_replaced_key_cannot_inherit_a_previous_catalog(self):
+        self.add()
+        self.client.get('/account-pool/key-options')
+        link = dict(provider='anthropic', model='claude-opus-5-6', api_provider=GROK)
+        self.assertEqual(self.client.post('/rules', json={'name': 'A', 'primary': link}).status_code, 200)
+        self.add(key=KEY + 'new', label='Another')
+        res = self.client.post('/rules', json={'name': 'B', 'primary': link})
+        self.assertEqual(res.status_code, 400, res.text)
+
+    def test_endpoint_override_never_inherits_a_listing_or_sends_a_key(self):
+        self.add()
+        url = '/account-pool/key-options'
+        self.assertTrue(self.client.get(url).json()['providers'])
+        rows = auth.read_credential_pool(GROK)
+        auth.write_credential_pool(GROK, [dict(rows[0], base_url='https://relay.example')])
+        with patch.object(self.pool.grok_profile(), 'fetch_models') as fetch:
+            self.assertEqual(self.client.get(url).json()['providers'], [])
+            fetch.assert_not_called()
+
+    def test_key_options_use_alias_for_a_registered_pool_without_a_known_logo(self):
+        auth.write_credential_pool('lab', [{'id': 'one', 'label': 'Internal', 'auth_type': 'api_key',
+                                            'access_token': KEY, 'source': 'manual'}])
+        self.api._save_alias('lab', 'one', 'Lab proxy')
+        profile = SimpleNamespace(base_url='https://lab.example', fetch_models=lambda api_key, **kw: ['lab-1'] if api_key == KEY else [])
+        with patch('providers.get_provider_profile', return_value=profile), patch('hermes_cli.models.provider_model_ids', return_value=['not-verified']):
+            view = self.client.get('/account-pool/key-options')
+        self.assertNotIn(KEY, view.text)
+        self.assertEqual(view.json()['providers'], [{'provider': 'lab', 'alias': 'Lab proxy', 'models': ['lab-1']}])
+
     def test_added_key_shows_spend_as_a_share_of_each_limit(self):
         res = self.add()
         self.assertEqual(res.status_code, 200, res.text)
@@ -218,7 +277,7 @@ class RouteAgentTests(GrokHome):
         self.install()
         self.weekly = {'remaining': 5, 'reset_at': time.time() + 5 * 86400}
         catalogs = patch.object(self.api, '_route_catalogs', return_value={
-            'anthropic': ['claude-opus-5-6'], GROK: ['claude-opus-5-6']})
+            'anthropic': ['claude-opus-5-6'], GROK: ['claude-opus-5-6'], 'api:' + GROK: ['claude-opus-5-6']})
         catalogs.start()
         self.addCleanup(catalogs.stop)
         real = self.pool.inventory
@@ -246,6 +305,37 @@ class RouteAgentTests(GrokHome):
 
     def provider(self):
         return self.config()['model']['provider']
+
+    def test_linked_primary_is_not_expanded_twice_and_releases_after_spend(self):
+        self.add()
+        login = {'provider': 'anthropic', 'model': 'claude-opus-5-6'}
+        res = self.client.post('/rules', json={'name': 'One', 'primary': dict(login, api_provider=GROK)})
+        rule = res.json()['state']['rules'][0]
+        state = self.client.post('/assign', json={'bot': 'planner', 'rule_id': rule['id']}).json()['state']
+        self.assertEqual(self.provider(), GROK)
+        self.assertEqual(self.config()['fallback_model'], login)
+        self.assertTrue(next(b for b in state['bots'] if b['name'] == 'planner')['in_sync'])
+        self.spend(50)
+        self.api.reroute_agents(force=True)
+        self.assertEqual(self.provider(), 'anthropic')
+        self.assertNotIn('fallback_model', self.config())
+
+    def test_linked_fallback_keeps_its_login_and_uses_the_ranked_api_provider(self):
+        self.add()
+        primary = {'provider': 'openai-codex', 'model': 'gpt-6.2-sol'}
+        login = {'provider': 'anthropic', 'model': 'claude-opus-5-6'}
+        link = dict(login, api_provider=GROK)
+        res = self.client.post('/rules', json={'name': 'Two', 'primary': primary, 'fallbacks': [link]})
+        self.assertEqual(res.status_code, 200, res.text)
+        rule = res.json()['state']['rules'][0]
+        self.assertEqual(rule['fallbacks'], [link])
+        state = self.client.post('/assign', json={'bot': 'planner', 'rule_id': rule['id']}).json()['state']
+        self.assertEqual(self.config()['fallback_model'], [dict(login, provider=GROK), login])
+        self.assertIn('planner', self.api._needs_grok())
+        self.assertTrue(next(b for b in state['bots'] if b['name'] == 'planner')['in_sync'])
+        self.spend(50)
+        self.api.reroute_agents(force=True)
+        self.assertEqual(self.config()['fallback_model'], login)
 
     def test_assigning_a_rule_uses_the_better_ranked_provider(self):
         self.add()

@@ -220,6 +220,29 @@ try {
   const ok3 = after[0] === before[1] && after[1] === before[0] && after.length === before.length
   console.log(`${ok3 ? 'PASS' : 'FAIL'} rule reorder by blank space: ${before.slice(0, 2).join(', ')} -> ${after.slice(0, 2).join(', ')}`)
 
+  // Reopening after narrow or hidden layout must never leave just section titles.
+  for (const width of [390, 1400, 600, 1400]) {
+    await send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+    await evaluate(`document.querySelector('[aria-label="Rule Deep thinkers"] [title="Edit rule"]').click()`)
+    for (let i = 0; i < 50 && !(await evaluate(`!!document.querySelector('.bm-route .bm-speed-select')`)); i++) await sleep(50)
+    const ok = await evaluate(`(() => {
+      const body = document.querySelector('.bm-modal-body'), box = e => e.getBoundingClientRect()
+      const rows = [...body.querySelectorAll('[data-route]')]
+      const first = rows[0].querySelector('.bm-route-actions')
+      if (!first.innerText.includes('Grok Build') || !first.innerText.includes('+ API key')) return false
+      if (widthTest && box(body.querySelector('input')).top !== box(body.querySelector('[aria-label="Context compaction"]')).top) return false
+      return body.scrollWidth <= body.clientWidth && rows.length === 4 && rows.every(row => {
+        const fields = [...row.querySelectorAll('.bm-field-row input, .bm-field-row .bm-select-btn')]
+        return fields.length >= 2 && fields.every(e => box(e).width > 40 && box(e).height > 12 &&
+          (e.tagName !== 'INPUT' || e.value) && (!widthTest || box(e).top === box(fields[0]).top))
+      })
+    })()`.replaceAll('widthTest', String(width >= 800)))
+    if (!ok) throw new Error('Incomplete or overflowing rule editor at ' + width)
+    await evaluate(`Array.from(document.querySelectorAll('.bm-modal button')).find(b => b.textContent === 'Cancel').click()`)
+    await sleep(60)
+  }
+  console.log('PASS repeated rule editor opens, API detection and responsive fields')
+
   // 4) rule editor (Deep thinkers: a default and three fallbacks): drag fallback 2 by its title row onto the top half of the default model
   await evaluate("document.querySelector('.bm-rules section.bm-card[aria-label=\"Rule Deep thinkers\"] [title=\"Edit rule\"]').click()")
   for (let i = 0; i < 40 && !(await evaluate("!!document.querySelector('.bm-modal .bm-fb')")); i++) await sleep(100)

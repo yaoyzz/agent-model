@@ -46,15 +46,19 @@ def _same(a, b):
 
 def twins(route, catalogs):
     """*route* first, then the same model on every other provider that lists it."""
-    if route.get('provider') not in PROVIDERS or route.get('base_url'):
+    selected = route.get('api_provider')
+    if selected == 'off' or route.get('base_url') or (not selected and route.get('provider') not in PROVIDERS):
         return [route]
     want, out = _name(route['model']), [route]
-    for provider in PROVIDERS:
+    for provider in ([selected] if selected else PROVIDERS):
         if provider == route['provider']:
             continue
-        model = next((m for m in catalogs.get(provider) or () if '@' not in m and _name(m) == want), None)
+        models = catalogs.get('api:' + provider if selected else provider)
+        model = next((m for m in models or () if '@' not in m and _name(m) == want), None)
         if model:
-            out.append({**route, 'provider': provider, 'model': model})
+            twin = {**route, 'provider': provider, 'model': model}
+            twin.pop('api_provider', None)
+            out.append(twin)
     return out
 
 
@@ -85,7 +89,7 @@ def _rule(rule, chain):
     return {**rule, 'primary': chain[0], 'fallbacks': [*chain[1:], *kept]}
 
 
-def routed(rule, accounts, catalogs, *, now, current=None):
+def _rank_slot(rule, accounts, catalogs, *, now, current=None):
     """The rule with its primary on the best-ranked provider, or *rule* itself when there is no choice."""
     options = twins(rule['primary'], catalogs)
     if len(options) < 2:
@@ -98,6 +102,12 @@ def routed(rule, accounts, catalogs, *, now, current=None):
             score, complete = _key_score(rows, now), True
             if not score and route is not rule['primary']:
                 continue
+        elif route is not rule['primary'] and rule['primary'].get('api_provider') == provider:
+            # A user-selected, unmetered provider is only an explicit backup, never a rank winner.
+            if not any(r.get('login') == 'api-key' and r.get('status') not in (*UNUSABLE, 'Error') for r in rows):
+                continue
+            scored.append([3, 0, position, route])
+            continue
         elif not rows and route is not rule['primary']:
             continue
         else:
@@ -116,10 +126,42 @@ def routed(rule, accounts, catalogs, *, now, current=None):
     return _rule(rule, [item[3] for item in sorted(scored, key=lambda item: item[:3])])
 
 
+def routed(rule, accounts, catalogs, *, now, current=None):
+    """Rank within each slot, never promoting a fallback above the default model."""
+    result = _rank_slot(rule, accounts, catalogs, now=now, current=current)
+    chain = [result['primary']]
+    for route in result.get('fallbacks') or []:
+        if route is rule['primary'] or not route.get('api_provider') or route['api_provider'] == 'off':
+            chain.append(route)
+            continue
+        slot = _rank_slot({'primary': route}, accounts, catalogs, now=now)
+        chain.extend([slot['primary'], *slot.get('fallbacks', [])])
+    return {**result, 'fallbacks': chain[1:]}
+
+
 def follows(cfg, rule, catalogs, matches):
-    """Whether a config is the rule, or the rule on any of its equivalent providers."""
+    """Match slot-by-slot against the actual chain, not a product of all possible orders."""
     if matches(cfg, rule):
         return True
+    raw = cfg.get('fallback_model') or []
+    actual = raw if isinstance(raw, list) else [raw]
     options = twins(rule['primary'], catalogs)
-    return any(matches(cfg, _rule(rule, list(chain)))
-               for size in range(1, len(options) + 1) for chain in permutations(options, size))
+    for size in range(1, len(options) + 1):
+        for order in permutations(options, size):
+            candidate = _rule(rule, list(order))
+            prefix = list(order[1:])
+            for route in candidate['fallbacks'][len(prefix):]:
+                pair = twins(route, catalogs) if route.get('api_provider') else [route]
+                if len(pair) == 2 and len(actual) >= len(prefix) + 2:
+                    a, b = actual[len(prefix):len(prefix) + 2]
+                    if isinstance(a, dict) and isinstance(b, dict):
+                        match = next(([x, y] for x, y in (pair, pair[::-1])
+                                      if a.get('provider') == x['provider'] and a.get('model') == x['model']
+                                      and b.get('provider') == y['provider'] and b.get('model') == y['model']), None)
+                        if match:
+                            prefix.extend(match)
+                            continue
+                prefix.append(route)
+            if matches(cfg, {**candidate, 'fallbacks': prefix}):
+                return True
+    return False

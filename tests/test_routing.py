@@ -17,7 +17,7 @@ def load(name):
 
 CODEX, CLAUDE, GROK = 'openai-codex', 'anthropic', 'grok-build'
 DAY = 86400
-CATALOGS = {CODEX: ['gpt-6.2-sol'], CLAUDE: ['claude-opus-5-6'],
+CATALOGS = {'api:' + GROK: ['claude-opus-5-6', 'gpt-6.2-sol'], CODEX: ['gpt-6.2-sol'], CLAUDE: ['claude-opus-5-6'],
             GROK: ['claude-opus-5-6', 'gpt-6.2-sol', 'grok-4.7']}
 
 
@@ -49,6 +49,29 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(out['primary'], route(GROK, 'claude-opus-5-6', reasoning_effort='high'))
         order, _ = self.pick(self.opus, account(CLAUDE, 80), account(GROK, 20))
         self.assertEqual(order[:2], [CLAUDE, GROK])
+
+    def test_fallback_keys_are_opt_in_and_rerank_inside_their_own_slot(self):
+        login = route(CODEX, 'gpt-6.2-sol', api_provider=GROK)
+        other = route(CLAUDE, 'unrelated')
+        rule = {'primary': dict(self.opus['primary'], api_provider='off'), 'fallbacks': [login, other]}
+        for left, pair in [(5, [GROK, CODEX]), (95, [CODEX, GROK])]:
+            order, result = self.pick(rule, account(CLAUDE, 1), account(CODEX, left), account(GROK, 80))
+            self.assertEqual(order, [CLAUDE, *pair, CLAUDE])
+            cfg = self.core.apply_rule_to_config({}, result)
+            self.assertNotIn('api_provider', str(cfg))
+            self.assertTrue(self.routing.follows(cfg, rule, CATALOGS, self.core.config_matches_rule))
+            cfg['fallback_model'].reverse()
+            self.assertFalse(self.routing.follows(cfg, rule, CATALOGS, self.core.config_matches_rule))
+        for key in (account(GROK, None), account(GROK, 80, in_rotation=False)):
+            self.assertEqual(self.pick(rule, account(CODEX, 2), key)[1], rule)
+        self.assertEqual(self.pick(rule, account(CODEX, 2), account(GROK, 90), catalogs={})[1], rule)
+
+    def test_multiple_linked_slots_stay_in_sync(self):
+        rule = {**self.opus, 'fallbacks': [dict(self.opus['fallbacks'][0], api_provider=GROK)]}
+        order, result = self.pick(rule, account(CLAUDE, 1), account(CODEX, 5), account(GROK, 80))
+        self.assertEqual(order, [GROK, CLAUDE, GROK, CODEX])
+        cfg = self.core.apply_rule_to_config({}, result)
+        self.assertTrue(self.routing.follows(cfg, rule, CATALOGS, self.core.config_matches_rule))
 
     def test_model_names_match_across_spelling(self):
         rule = {'primary': route(CODEX, 'gpt-6.2-sol'), 'fallbacks': []}

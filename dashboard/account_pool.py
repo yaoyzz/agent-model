@@ -1,6 +1,6 @@
-"""Shared Hermes pool inventory, priority and account-pool 4.x management.
+"""Shared Hermes pool inventory, priority and account management.
 
-The companion owns parking, OAuth, tracking and the balance timer. Only explicit
+Account Pool 4.x can coordinate parking, OAuth, tracking and the balance timer. Only explicit
 management actions and owner-side lifecycle hooks may change pool state.
 """
 from __future__ import annotations
@@ -90,7 +90,7 @@ def _admitted_dir(root):
 
     Uses Hermes' loader rule (``plugins.enabled`` must be a list; ``plugins.disabled`` and plugin
     identity are honoured), then checks the manifests name account-pool 4.x and its dashboard API.
-    Anything unexpected fails closed: the page stays read-only.
+    Anything unexpected disables companion integration, not the independent native controls.
     """
     from pm.plugin_declarations import read_native_manifest
     from pm.plugins_state import _enabled_from_config, read_home_selection
@@ -172,14 +172,16 @@ def management_block(root):
     return None
 
 
-def _json(path, max_bytes):
+def _json(path, max_bytes, *, strict=False):
     try:
         with path.open('rb') as fh:
             raw = fh.read(max_bytes + 1)
         data = json.loads(raw) if len(raw) <= max_bytes else None
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            return data
     except (OSError, ValueError):
-        return {}
+        pass
+    return None if strict else {}
 
 
 def number(value):
@@ -1110,6 +1112,7 @@ def _account_health(entry, parked, until, now, quota_limit, measured, bots, fail
 
 
 def inventory(root, live, api, block=None, *, homes=(), claude=None):
+    from agent.credential_persistence import is_borrowed_credential_source
     from agent.credential_pool import PooledCredential, _exhausted_until
     from hermes_cli.auth import read_credential_pool
 
@@ -1128,7 +1131,7 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
               and isinstance(r.get('_provider'), str) and isinstance(r.get('id'), str)} if isinstance(meta, list) else set()
     privacy = _json(root / 'account-pool.json', 1 << 20).get('mask_emails') is True
     requests, rows, reset_due = [], [], {}
-    rotation = 'unavailable'
+    rotation = 'native'
     with home_scope(root):
         claude = claude or ClaudeLogins(root)
         pools = dict(read_credential_pool())
@@ -1145,6 +1148,8 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
                     continue
                 borrowed = provider == 'anthropic' and detached is not None
                 entry = detached if borrowed else PooledCredential.from_dict(provider, raw)
+                if api is None and is_borrowed_credential_source(entry.source, provider):
+                    borrowed = True
                 snap = request = monthly = None
                 metered = provider == GROK
                 try:
@@ -1215,9 +1220,9 @@ def inventory(root, live, api, block=None, *, homes=(), claude=None):
     for row in accounts:
         row.pop('_priority')
     return {'accounts': accounts, 'rotation': rotation, 'management': managed,
-            'can_park': managed,
+            'can_park': block is None,
             'can_add_key': block is None and _has_grok_profile(),
-            'management_note': None if managed else block or 'Enable Account Pool 4.x in the default profile and refresh.',
+            'management_note': block,
             'signin': signin_options(api) if managed and supports_signin(api) else []}
 
 
@@ -1490,12 +1495,140 @@ def delete_account(api, provider, entry_id, held_path):
     return None
 
 
+def _save_cooldown(entry, now, held_path, held):
+    from agent.credential_pool import _exhausted_until
+    key = f'{entry.provider}:{entry.id}'
+    until = _exhausted_until(entry)
+    if until is not None and until > now:
+        held[key] = {
+            **{k: getattr(entry, k, None) for k in _HELD_FIELDS},
+            'last_error_reset_at': until,
+            'extra': {k: entry.extra[k] for k in _HELD_EXTRA if isinstance(entry.extra.get(k), (str, int, float))}}
+    elif key in held:
+        del held[key]  # Previous hold was released outside Agent Model.
+    else:
+        return
+    _write_json(held_path, held)
+
+
+def _released_entry(entry, prior, now):
+    """Restore a running cooldown or clear just the park, never model limits or entitlement benches."""
+    from dataclasses import fields
+    from agent.credential_pool_admin import _cleared_status_copy
+
+    waits = []
+    prior = prior if isinstance(prior, dict) else {}
+    if number(prior.get('last_error_reset_at')) and prior['last_error_reset_at'] > now:
+        waits.append(prior['last_error_reset_at'])
+    week, session, _, _ = _quota_for_entry(entry, now, [])
+    waits += [q['reset_at'] for q in (week, session)
+              if q and q['remaining'] <= 0 and q['reset_at'] and q['reset_at'] > now]
+    if waits:
+        # A newer status time wins Hermes' recency merge; no reset marker is written.
+        extra = {k: v for k, v in entry.extra.items() if k not in _HELD_EXTRA}
+        saved = prior.get('extra') or {}
+        extra.update({k: saved[k] for k in _HELD_EXTRA if k in saved})
+        return replace(entry, last_status='exhausted', last_status_at=now,
+                       last_error_code=prior.get('last_error_code') or 429,
+                       last_error_reason=prior.get('last_error_reason') or 'rate_limit_error',
+                       last_error_message=None, last_error_reset_at=max(waits), extra=extra)
+    names = {f.name for f in fields(entry)}
+    model_state = {k: getattr(entry, k) for k in ('model_cooldowns', 'model_cooldown_kinds') if k in names}
+    return replace(_cleared_status_copy(entry), **model_state)
+
+
+def _native_park(provider, entry_id, held_path, parked):
+    """Edit only persisted status under the native lock. Never seed, refresh or rotate credentials."""
+    from agent.credential_persistence import is_borrowed_credential_source
+    from agent.credential_pool import PooledCredential
+    from hermes_cli.auth import _auth_store_lock, read_credential_pool, write_credential_pool
+    from hermes_constants import get_default_hermes_root
+
+    root = Path(get_default_hermes_root())
+    if management_block(root):
+        return {'ok': False, 'error': 'scope'}
+    with _auth_store_lock():
+        raw = read_credential_pool(provider)
+        ids = [r['id'] for r in raw]
+        if entry_id not in ids:
+            return {'ok': False, 'error': 'missing'}
+        if len(set(ids)) != len(ids):
+            return {'ok': False, 'error': 'conflict'}
+        entries = [PooledCredential.from_dict(provider, r) for r in raw]
+        index = ids.index(entry_id)
+        entry = entries[index]
+        if is_borrowed_credential_source(entry.source, provider) or (
+                parked and entry.last_status in ('dead', 'suspended')):
+            return {'ok': False, 'error': 'unavailable'}
+        marked = entry.last_status == 'exhausted' and entry.last_error_reason == 'parked'
+        # Keep the optional 4.x list in sync: a later balance releases any unlisted park.
+        path = root / 'account-pool-parking.json'
+        meta = _json(path, 1 << 20) if path.exists() else {'version': 4, 'parked': []}
+        parks = meta.get('parked')
+        if meta.get('version', 4) != 4 or not isinstance(parks, list):
+            return {'ok': False, 'error': 'conflict'}
+        listed = {(p['_provider'], p['id']) for p in parks}
+        keep = [p for p in parks if (p['_provider'], p['id']) != (provider, entry_id)]
+        now = time.time()
+        key = f'{provider}:{entry_id}'
+        held = _json(held_path, 1 << 20, strict=True) if held_path.exists() else {}
+        if held is None or (key in held and not isinstance(held[key], dict)):
+            return {'ok': False, 'error': 'conflict'}
+        cleared = None
+        if parked:
+            if marked and (provider, entry_id) in listed:
+                return {'ok': True}
+            if _usable(entry, now, listed) and not any(
+                    e.id != entry_id and _backup_for_delete(e, now, listed) for e in entries):
+                return {'ok': False, 'error': 'last'}
+            if not marked:
+                _save_cooldown(entry, now, held_path, held)
+            keep.append({'_provider': provider, 'id': entry_id, 'label': entry_id,
+                         '_by': 'agent-model', '_parked_at': now})
+            # No renewal timer. A 429 or quota-shaped message would let the Codex probe lift the hold.
+            raw[index] = dict(raw[index], last_status='exhausted', last_status_at=now,
+                              last_error_code=None, last_error_message=None, last_error_reason='parked',
+                              last_error_reset_at=4070908800.0)  # 2099-01-01 UTC
+        elif marked:
+            released = _released_entry(entry, held.get(key), now)
+            # Patch status only: serializing an entire hydrated entry can drop opaque fields.
+            row = raw[index].copy()
+            for field in ('last_status', 'last_error_message', 'status_cleared_at', *_HELD_FIELDS):
+                row[field] = getattr(released, field)
+            for field in _HELD_EXTRA:
+                if field in released.extra:
+                    row[field] = released.extra[field]
+                else:
+                    row.pop(field, None)
+            raw[index] = row
+            if released.last_status is None:
+                cleared = [entry_id]  # Otherwise the recency merge puts the park back.
+        elif len(keep) == len(parks):
+            return {'ok': False, 'error': 'not-parked'}
+        _write_json(path, dict(meta, parked=keep))
+        try:
+            if parked or marked:  # Never clear a newer failure that displaced a hold.
+                write_credential_pool(provider, raw, status_cleared_ids=cleared)
+                if read_credential_pool(provider) != raw:
+                    _write_json(path, meta)
+                    return {'ok': False, 'error': 'conflict'}
+        except Exception:
+            _write_json(path, meta)
+            raise
+        if not parked and key in held:
+            del held[key]
+            _write_json(held_path, held)
+    return {'ok': True}
+
+
 def park(api, provider, entry_id, held_path):
-    """Park through account-pool's own park list and Hermes hold, with a stricter last-account guard.
+    """Park through Hermes, coordinating with the admitted 4.x companion when present.
 
     The account-wide cooldown the park overrides is kept in ``held_path`` (no secrets) so unpark can
     restore it. Returns ``{'ok': bool, 'error': str}``.
     """
+    if api is None:
+        return _native_park(provider, entry_id, held_path, True)
     core = api.core
     with api._exclusive():
         parks = core._read_parked()
@@ -1512,15 +1645,7 @@ def park(api, provider, entry_id, held_path):
             if _usable(entry, now, listed) and not any(
                     e.id != entry_id and _usable(e, now, listed) for e in entries):
                 return {'ok': False, 'error': 'last'}
-            held = _json(held_path, 1 << 20)
-            from agent.credential_pool import _exhausted_until
-            until = _exhausted_until(entry)
-            if entry.last_status == 'exhausted' and until is not None and until > now:
-                held[f'{provider}:{entry_id}'] = {
-                    **{k: getattr(entry, k, None) for k in _HELD_FIELDS},
-                    'last_error_reset_at': until,
-                    'extra': {k: entry.extra[k] for k in _HELD_EXTRA if isinstance(entry.extra.get(k), (str, int, float))}}
-                _write_json(held_path, held)
+            _save_cooldown(entry, now, held_path, _json(held_path, 1 << 20))
             item = {'_provider': provider, 'id': entry_id, 'label': entry.label, '_parked_at': now,
                     '_parked_at_h': time.strftime('%Y-%m-%d %H:%M'), '_by': 'agent-model'}
             core._write_parked(parks + [item])  # list first: balance re-applies any park it lists
@@ -1538,8 +1663,8 @@ def unpark(api, provider, entry_id, held_path):
     account-pool 4.x unpark uses ``reset_status``, which also wipes entitlement benches and
     model rate limits; this uses the same locked pool mutation without losing them.
     """
-    from dataclasses import fields
-    from agent.credential_pool_admin import _cleared_status_copy
+    if api is None:
+        return _native_park(provider, entry_id, held_path, False)
 
     core = api.core
     key = f'{provider}:{entry_id}'
@@ -1555,31 +1680,12 @@ def unpark(api, provider, entry_id, held_path):
             core._write_parked(keep)
             try:
                 if core._park_mark(entry):
-                    now = time.time()
-                    names = {f.name for f in fields(entry)}
-                    model_state = {k: getattr(entry, k) for k in ('model_cooldowns', 'model_cooldown_kinds') if k in names}
-                    prior = held.get(key) if isinstance(held.get(key), dict) else {}
-                    waits = []
-                    if number(prior.get('last_error_reset_at')) and prior['last_error_reset_at'] > now:
-                        waits.append(prior['last_error_reset_at'])
-                    week, session, _, _ = _quota_for_entry(entry, now, [])
-                    waits += [q['reset_at'] for q in (week, session)
-                              if q and q['remaining'] <= 0 and q['reset_at'] and q['reset_at'] > now]
-                    if waits:
-                        # Still limited: replace the park with the real cooldown. A newer status
-                        # time wins Hermes' recency merge; no reset marker is written.
-                        extra = {k: v for k, v in entry.extra.items() if k not in _HELD_EXTRA}
-                        extra.update(prior.get('extra') or {})
-                        restored = replace(entry, **model_state, last_status='exhausted', last_status_at=now,
-                                           last_error_code=prior.get('last_error_code') or 429,
-                                           last_error_reason=prior.get('last_error_reason') or 'rate_limit_error',
-                                           last_error_message=None, last_error_reset_at=max(waits), extra=extra)
-                        pool._replace_entry(entry, restored)
-                        pool._persist()
-                    else:
-                        cleared = replace(_cleared_status_copy(entry), **model_state)
-                        pool._replace_entry(entry, cleared)
+                    released = _released_entry(entry, held.get(key), time.time())
+                    pool._replace_entry(entry, released)
+                    if released.last_status is None:
                         pool._persist(status_cleared_ids=[entry_id])
+                    else:
+                        pool._persist()
             except Exception:
                 core._write_parked(parks)
                 raise

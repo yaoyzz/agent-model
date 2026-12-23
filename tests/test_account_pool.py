@@ -75,6 +75,154 @@ class PoolApiTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
+    def test_standalone_park_capability_is_not_companion_management(self):
+        self._shared_codex_pool()
+        with patch.object(self.api.account_pool, '_refresh_inventory'):
+            data = self.client.get('/account-pool').json()
+        self.assertTrue(data['can_park'])
+        self.assertFalse(data['management'])
+        self.assertIsNone(data['management_note'])
+        self.assertEqual(data['signin'], [])
+        self.assertEqual(data['rotation'], 'native')
+
+    def test_standalone_park_changes_native_codex_selection_by_exact_id(self):
+        from agent.credential_pool import load_pool
+        provider = self._shared_codex_pool()
+        rows = auth.read_credential_pool(provider)
+        rows[0].update(model_cooldowns={'limited': time.time() + 3600},
+                       model_cooldown_kinds={'limited': 'entitlement'})
+        auth.write_credential_pool(provider, rows)
+        url = '/account-pool/park'
+        def change(parked, key='id0'):
+            return self.client.post(url, json=dict(provider=provider, id=key, parked=parked))
+        self.assertEqual(load_pool(provider).select(model='working').id, 'id0')
+        self.assertEqual(change('false').status_code, 400)
+        self.assertEqual(change(True, '1').status_code, 404)
+        for _ in range(2):
+            result = change(True)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json(), {'ok': True})
+        parked, backup = auth.read_credential_pool(provider)
+        self.assertEqual(parked['last_error_reason'], 'parked')
+        self.assertIsNone(parked.get('last_error_code'))  # 429 would let the Codex probe reopen the park.
+        self.assertEqual(backup, rows[1])
+        self.assertEqual(load_pool(provider).select(model='working').id, 'id1')
+        with patch.object(self.api.account_pool, '_refresh_inventory'):
+            data = self.client.get('/account-pool').json()
+        target = next(r for r in data['accounts'] if r['id'] == 'id0')
+        self.assertEqual(target['status'], 'Parked')
+        self.assertFalse(target['can_delete'])
+        self.assertEqual(change(True, 'id1').status_code, 409)
+        self.assertEqual(change(False).status_code, 200)
+        self.assertEqual(load_pool(provider).select(model='working').id, 'id0')
+        self.assertEqual(load_pool(provider).select(model='limited').id, 'id1')
+        restored = auth.read_credential_pool(provider)[0]
+        for field in ('model_cooldowns', 'model_cooldown_kinds', 'access_token'):
+            self.assertEqual(restored[field], rows[0][field])
+        self.assertEqual(change(False).status_code, 409)
+
+    def test_standalone_park_restores_cooldown_and_later_spent_window(self):
+        from agent.credential_pool import load_pool
+        provider = 'openrouter'
+        now = time.time()
+        limited = dict(id='held', source='manual', access_token='fixture-held', last_status='exhausted',
+                       last_status_at=now, last_error_code=429, last_error_reason='rate_limit_error',
+                       last_error_message='private provider message', last_error_reset_at=now + 3600,
+                       failure_reason='rate_limit', cooldown_kind='window', status_cleared_at=now - 60,
+                       model_cooldowns={'limited': now + 7200}, model_cooldown_kinds={'limited': 'entitlement'})
+        auth.write_credential_pool(provider, [limited, dict(id='ready', source='manual', access_token='fixture-ready')])
+        def change(key, park):
+            return self.client.post('/account-pool/park', json=dict(provider=provider, id=key, parked=park))
+        self.assertEqual(change('ready', True).status_code, 409)
+        for later in (None, {'remaining': 0, 'reset_at': now + 5400}):
+            self.assertEqual(change('held', True).status_code, 200)
+            held = self.api._pool_files()[0].read_text(encoding='utf-8')
+            self.assertNotIn('fixture-', held)
+            self.assertNotIn('private provider message', held)
+            with patch.object(self.api.account_pool, '_quota_for_entry', return_value=(later, None, now, bool(later))):
+                self.assertEqual(change('held', False).status_code, 200)
+            row = auth.read_credential_pool(provider)[0]
+            self.assertEqual(row['last_error_reset_at'], later['reset_at'] if later else limited['last_error_reset_at'])
+            for field in ('last_status', 'last_error_code', 'last_error_reason', 'status_cleared_at',
+                          'model_cooldowns', 'model_cooldown_kinds', 'failure_reason', 'cooldown_kind'):
+                self.assertEqual(row[field], limited[field])
+            self.assertEqual(load_pool(provider).choose(model='working').id, 'ready')
+
+    def test_standalone_park_honours_existing_companion_holds(self):
+        import json
+        provider = 'openrouter'
+        path = self.home / 'account-pool-parking.json'
+        # A future companion balance releases an unlisted park; keep the metadata in sync.
+        other = {'_provider': 'another', 'id': 'one', '_by': 'fixture'}
+        existing = {'_provider': provider, 'id': 'two', '_by': 'account-pool'}
+        path.write_text(json.dumps({'version': 4, 'parked': [other, existing]}), encoding='utf-8')
+        auth.write_credential_pool(provider, [dict(id=key, source='manual', access_token='fixture-' + key,
+                                                   label='fixture-' + key) for key in ('one', 'two')])
+        def change(key, parked):
+            return self.client.post('/account-pool/park', json=dict(provider=provider, id=key, parked=parked))
+        self.assertEqual(change('one', True).status_code, 409)
+        self.assertEqual(change('two', False).status_code, 200)  # List only: leave Hermes status alone.
+        self.assertEqual(change('one', True).status_code, 200)
+        saved = path.read_text(encoding='utf-8')
+        self.assertNotIn('fixture-one', saved)
+        metadata = json.loads(saved)
+        self.assertEqual(metadata['version'], 4)
+        self.assertEqual([(row['_provider'], row['id']) for row in metadata['parked']],
+                         [('another', 'one'), (provider, 'one')])
+        self.assertEqual(change('one', False).status_code, 200)
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['parked'], [other])
+
+    def test_standalone_park_refuses_external_dead_and_wrong_scope(self):
+        from agent.secret_scope import reset_secret_scope, set_secret_scope
+        provider = 'openrouter'
+        pool = self.api.account_pool
+        auth.write_credential_pool(provider, [dict(id='external', source='env:TEST_UNUSED'),
+            dict(id='gone', source='manual', access_token='fixture-dead', last_status='dead'),
+            dict(id='ready', source='manual', access_token='fixture-ready'),
+            dict(id='backup', source='manual', access_token='fixture-backup')])
+        before = auth.read_credential_pool(provider)
+        def park(key):
+            return self.client.post('/account-pool/park', json=dict(provider=provider, id=key, parked=True))
+        worker = self._worker()
+        with pool.home_scope(worker):
+            self.assertEqual(park('ready').status_code, 409)
+            self.assertFalse(self.client.get('/account-pool').json()['can_park'])
+        token = set_secret_scope({}, profile_home=str(worker))
+        try:
+            self.assertEqual(park('ready').status_code, 409)
+            self.assertFalse(self.client.get('/account-pool').json()['can_park'])
+        finally:
+            reset_secret_scope(token)
+        for key in ('external', 'gone'):
+            self.assertEqual(park(key).status_code, 409)
+        self.assertEqual(auth.read_credential_pool(provider), before)
+        self.assertFalse((self.home / 'account-pool-parking.json').exists())
+        data = self.client.get('/account-pool').json()
+        self.assertTrue(next(r['read_only'] for r in data['accounts'] if r['id'] == 'external'))
+
+    def test_standalone_park_keeps_unrelated_fields_and_refuses_unreadable_cooldown(self):
+        provider = 'openrouter'
+        auth.write_credential_pool(provider, [dict(id=key, source='manual', access_token='fixture-' + key,
+                                                   custom=None) for key in ('one', 'two')])
+        def change(parked):
+            return self.client.post('/account-pool/park', json=dict(provider=provider, id='one', parked=parked))
+        original = auth.read_credential_pool(provider)
+        with patch.object(auth, 'write_credential_pool', return_value=[]):
+            self.assertEqual(change(True).status_code, 409)
+        self.assertEqual(auth.read_credential_pool(provider), original)
+        self.assertEqual(change(True).status_code, 200)
+        before = auth.read_credential_pool(provider)
+        held = self.api._pool_files()[0]
+        held.parent.mkdir(parents=True, exist_ok=True)
+        held.write_text('{', encoding='utf-8')
+        self.assertEqual(change(False).status_code, 409)
+        self.assertEqual(auth.read_credential_pool(provider), before)
+        held.unlink()
+        self.assertEqual(change(False).status_code, 200)
+        after = auth.read_credential_pool(provider)[0]
+        for key, value in original[0].items():
+            self.assertEqual(after[key], value)
+
     def test_native_delete_manual_codex_without_companion(self):
         # No companion installed: only independent, persisted credentials can be removed.
         provider = 'openai-codex'

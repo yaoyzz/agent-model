@@ -616,7 +616,8 @@ def _needs_grok() -> set[str]:
     for rule in _store().load()["rules"]:
         primary = rule.get("primary") or {}
         routes = [primary, *core.rule_fallbacks(rule)]
-        if any(map(uses, routes)) or (primary.get("model") and any(map(uses, routing.twins(primary, catalogs)))):
+        if any(map(uses, routes)) or any(r.get("model") and any(map(uses, routing.twins(r, catalogs)))
+                                         for r in routes if r is primary or r.get('api_provider')):
             need.update(rule["bots"])
     return need
 
@@ -643,20 +644,40 @@ _reroute_lock = threading.Lock()
 _rerouted_at = 0.0
 
 
-def _route_catalogs() -> dict:
-    """Last live model list per routable provider. Session hooks read this file, never the network."""
+def _catalog_file(name):
     try:
-        data = json.loads((_data_dir() / _ROUTE_CATALOGS).read_text(encoding="utf-8"))
+        data = json.loads((_data_dir() / name).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return {}
-    return {p: [str(m) for m in ids] for p, ids in data.items() if isinstance(ids, list)} if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _pool_signature(rows):
+    # Bind cached evidence to both the credential and its endpoint without storing either.
+    return sorted(account_pool.budget().fingerprint(r['access_token'] + '\0' + (r.get('base_url') or ''))
+                  for r in rows)
+
+
+def _route_catalogs() -> dict:
+    """Hooks use disk only. Discovering an API key must not change unrelated rules."""
+    catalogs = {p: ids for p, ids in _catalog_file(_ROUTE_CATALOGS).items()
+                if p in routing.PROVIDERS and isinstance(ids, list)}
+    saved = _catalog_file(_KEY_CATALOGS)
+    if saved:
+        with account_pool.home_scope(_hermes_root()):
+            pools = _api_rows()
+        for provider, record in saved.items():
+            if (provider in pools and isinstance(record, dict) and isinstance(record.get('models'), list)
+                    and record.get('signature') == _pool_signature(pools[provider])):
+                catalogs['api:' + provider] = record['models']
+    return catalogs
 
 
 def _save_route_catalog(provider: str, ids: list[str]) -> None:
     if provider not in routing.PROVIDERS or not ids:
         return
     with _catalog_lock:
-        data = _route_catalogs()
+        data = _catalog_file(_ROUTE_CATALOGS)
         if data.get(provider) == ids:
             return
         try:
@@ -669,7 +690,7 @@ def _bot_catalogs(bot: dict, catalogs: dict) -> dict:
     """Drop Grok Build for a profile that has not installed the provider: it could not run there."""
     if (Path(bot["path"]) / "plugins" / routing.GROK / "plugin.yaml").is_file():
         return catalogs
-    return {p: ids for p, ids in catalogs.items() if p != routing.GROK}
+    return {p: ids for p, ids in catalogs.items() if p not in (routing.GROK, 'api:' + routing.GROK)}
 
 
 def _standings() -> Optional[list[dict]]:
@@ -677,7 +698,7 @@ def _standings() -> Optional[list[dict]]:
     try:
         root = _hermes_root()
         with account_pool.home_scope(root):
-            if not account_pool.has_api_key():
+            if not account_pool.has_api_key() and not _api_rows():
                 return []
         return account_pool.standings(root, _profile_homes()[0].values())
     except (Exception, SystemExit) as exc:
@@ -689,8 +710,9 @@ def _follows_rule(bot: dict, cfg: dict, rule: dict) -> bool:
     # A model already in the config stays recognisable after a provider stops listing it.
     catalogs = dict(_bot_catalogs(bot, _route_catalogs()))
     for route in (core.route_from_model_block(cfg.get("model")), *core.routes_from_fallback(cfg.get("fallback_model"))):
-        if route and route["provider"] in routing.PROVIDERS:
-            catalogs[route["provider"]] = [route["model"], *catalogs.get(route["provider"], [])]
+        if route:
+            for name in (route['provider'], 'api:' + route['provider']):
+                catalogs[name] = [route['model'], *catalogs.get(name, [])]
     return routing.follows(cfg, rule, catalogs, core.config_matches_rule)
 
 
@@ -791,9 +813,10 @@ def reroute_agents(*, force: bool = False) -> list[str]:
             return _reroute(standings)
 
 
-def _uses_grok(cfg: dict) -> bool:
+def _uses_key(cfg: dict, rule: dict) -> bool:
+    providers = {routing.GROK, *(r.get('api_provider') for r in [rule['primary'], *core.rule_fallbacks(rule)])}
     routes = (core.route_from_model_block(cfg.get("model")), *core.routes_from_fallback(cfg.get("fallback_model")))
-    return any(r and r["provider"] == routing.GROK for r in routes)
+    return any(r and r["provider"] in providers for r in routes)
 
 
 def _release_routes(rule: Optional[dict], names) -> None:
@@ -803,7 +826,7 @@ def _release_routes(rule: Optional[dict], names) -> None:
         for name in names if rule else ():
             try:
                 cfg = _read_cfg(bots[name])
-                if _uses_grok(cfg) and _untouched(name, cfg) and _follows_rule(bots[name], cfg, rule):
+                if _uses_key(cfg, rule) and _untouched(name, cfg) and _follows_rule(bots[name], cfg, rule):
                     leaving.append(name)
             except Exception as exc:
                 log.debug("agent-model: route of %s not released (%s)", name, type(exc).__name__)
@@ -818,7 +841,7 @@ def _reroute(standings: list[dict]) -> list[str]:
             try:
                 cfg = _read_cfg(bots[name]) if name in bots else None
                 # Without a key only agents still on Grok Build have anywhere to go.
-                if (cfg and (standings or _uses_grok(cfg)) and _untouched(name, cfg)
+                if (cfg and (standings or _uses_key(cfg, rule)) and _untouched(name, cfg)
                         and _follows_rule(bots[name], cfg, rule)):
                     names.append(name)
             except Exception as exc:
@@ -1224,6 +1247,91 @@ def set_account_alias(body: dict = Body(...)):
     return {'ok': True}
 
 
+# Never put a key, credential id or endpoint in the rule editor. The inventory is
+# grouped by provider because Hermes, not the rule, chooses within its pool.
+_key_lock = threading.Lock()
+_KEY_CATALOGS = 'key-catalogs.json'
+
+
+def _api_rows():
+    from hermes_cli.auth import read_credential_pool
+    out = {}
+    for provider, pool in read_credential_pool().items():
+        if not account_pool.PROVIDER.fullmatch(provider) or not isinstance(pool, list):
+            continue
+        rows = [r for r in pool if isinstance(r, dict) and r.get('auth_type') in ('api_key', 'api-key')
+                and r.get('access_token') and r.get('last_status') not in ('dead', 'suspended')
+                and r.get('last_error_reason') != 'parked']
+        if rows:
+            out[provider] = rows
+    return out
+
+
+def _listed_models(provider, rows):
+    from providers import get_provider_profile
+    # Only a registered provider may query its own endpoint. A pooled override
+    # must never have its credentials forwarded to the provider's public host.
+    profile = account_pool.grok_profile() if provider == routing.GROK else get_provider_profile(provider)
+    if not profile or provider.startswith('custom'):
+        return []
+    if any(r.get('base_url') and r['base_url'].rstrip('/') != profile.base_url.rstrip('/') for r in rows):
+        return []
+    # Hermes can select any key in this pool, so require a match on every one.
+    sets = [profile.fetch_models(api_key=r['access_token'], timeout=8) or [] for r in rows]
+    return [m for m in sets[0] if all(m in ids for ids in sets[1:])]
+
+
+@router.get('/account-pool/key-options')
+def key_options():
+    root = _hermes_root()
+    block = account_pool.management_block(root)
+    if block:
+        raise HTTPException(409, block)
+    options = []
+    try:
+        aliases = _aliases()
+    except (OSError, ValueError):
+        aliases = {}
+    # Single flight across editors; one inventory serves every route in a dialog.
+    with _key_lock:
+        previous = _catalog_file(_KEY_CATALOGS)
+        current = {}
+        for provider, rows in _api_rows().items():
+            try:
+                secrets = [r['access_token'] for r in rows]
+                signature = _pool_signature(rows)
+                record = previous.get(provider) or {}
+                if record.get('signature') == signature and 0 <= time.time() - record.get('stamp', 0) < CATALOG_TTL:
+                    models = record['models']
+                else:
+                    models = [m for m in _listed_models(provider, rows) if isinstance(m, str) and m
+                              and not any(k in m for k in secrets)]
+                    record = {'signature': signature, 'stamp': time.time(), 'models': models}
+                if not models:
+                    continue
+                current[provider] = record
+                first = rows[0]
+                alias = aliases.get(f"{provider}:{first.get('id')}") or first.get('label') or ''
+                if not isinstance(alias, str) or '@' in alias or any(k in alias for k in secrets):
+                    alias = ''
+                options.append({'provider': provider, 'models': models, 'alias': alias[:128]})
+            except (Exception, SystemExit) as exc:
+                log.debug('agent-model: key model list unavailable (%s)', type(exc).__name__)
+        if current != previous:
+            core._atomic_write_json(_data_dir() / _KEY_CATALOGS, current)
+    return {'providers': options}
+
+
+def _validate_links(rule, previous=()):
+    for i, route in enumerate([rule['primary'], *core.rule_fallbacks(rule)]):
+        provider = route.get('api_provider')
+        if not provider or provider == 'off' or (i < len(previous) and previous[i] == route):
+            continue
+        with account_pool.home_scope(_hermes_root()):
+            if provider not in _api_rows() or len(routing.twins(route, _route_catalogs())) < 2:
+                raise ValueError('No configured API key lists this model. Reopen the rule and try again.')
+
+
 @router.get('/account-pool')
 def get_account_pool():
     homes, _ = _profile_homes()
@@ -1383,7 +1491,10 @@ def set_account_parked(body: dict = Body(...)):
             or not isinstance(entry_id, str) or not account_pool.ENTRY_ID.fullmatch(entry_id)
             or type(parked) is not bool):
         raise HTTPException(400, 'Choose an account and a parking state.')
-    api = _pool_backend(required=True)
+    block = account_pool.management_block(_hermes_root())
+    if block:
+        raise HTTPException(409, block)
+    api = _pool_backend()
     held = _pool_files()[0]
     try:
         from hermes_cli.auth import read_credential_pool
@@ -1492,6 +1603,7 @@ def create_rule(body: dict = Body(...)):
             rule = store.create(data, body.get("name"), body.get("primary"), _fallbacks_of(body),
                                 body.get("compaction", "default"), body.get("service_tier", "default"))
             _validate_speed(rule)
+            _validate_links(rule)
         except ValueError as exc:
             _bad_request(exc)
         store.save(data)
@@ -1537,8 +1649,11 @@ def update_rule(rule_id: str, body: dict = Body(...)):
             if ('expected_updated_at' in body and
                     body['expected_updated_at'] != store.find(data, rule_id).get('updated_at')):
                 raise HTTPException(status_code=409, detail='This rule changed elsewhere. Close and reopen it before saving.')
+            old = store.find(data, rule_id)
+            previous = [old['primary'], *core.rule_fallbacks(old)]
             rule = store.update(data, rule_id, patch)
             _validate_speed(rule)
+            _validate_links(rule, previous)
         except KeyError:
             raise HTTPException(status_code=404, detail="rule not found")
         except ValueError as exc:
