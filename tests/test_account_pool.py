@@ -75,6 +75,67 @@ class PoolApiTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
+    def test_codex_json_signin_requires_provider_confirmation_and_appends_in_owner_scope(self):
+        from hermes_cli import auth_codex
+        from unittest.mock import MagicMock
+        from agent import credential_pool as cp
+        provider = self._shared_codex_pool()
+        before = auth.read_credential_pool(provider)
+        email = 'owner+test@example.test'
+        req = {'provider': provider, 'label': email, 'method': 'device'}
+        path = '/account-pool/signin/'
+        with patch.object(self.api.account_pool, '_refresh_inventory'):
+            info = self.client.get('/account-pool').json()
+        self.assertTrue(info.get('codex_signin'))
+        challenge = dict(device_auth_id='private-id', user_code='TEST-ONLY', interval=3)
+        fresh = dict(access_token='fixture-fresh', refresh_token='fixture-refresh')
+        response = MagicMock(status_code=200)
+        http = MagicMock()
+        http.__enter__.return_value.post.return_value = response
+        with patch.object(auth_codex, '_codex_request_device_code', return_value=challenge) as start, \
+             patch.object(auth_codex, '_codex_http_client', return_value=http), \
+             patch.object(auth_codex, '_codex_exchange_authorization_code', return_value=fresh), \
+             patch.object(cp, 'label_from_token', side_effect=lambda t, default: email if t == 'fixture-fresh' else default):
+            self.assertEqual(self.client.post(path + 'start', json={**req, 'tokens': fresh}).status_code, 400)
+            start.assert_not_called()
+            def begin():
+                r = self.client.post(path + 'start', json=req)
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn('private-id', r.text)
+                return {'flow': r.json()['flow']}
+            def finish(flow):
+                with patch.object(self.api.codex_signin, 'now', return_value=self.api.codex_signin.now() + 5):
+                    r = self.client.post(path + 'step', json=flow)
+                    self.assertNotIn('fixture', r.text)
+                    return r.json()['status']
+            cancelled = begin()
+            self.assertEqual(self.client.post(path + 'cancel', json=cancelled).status_code, 200)
+            self.assertEqual(finish(cancelled), 'error')
+            with patch.object(self.api.account_pool, 'management_block', return_value='owner only'):
+                self.assertEqual(self.client.post(path + 'start', json=req).status_code, 409)
+            interrupted = begin()
+            def interrupt(*args, **kwargs):
+                self.api.codex_signin.cancel(self.api._hermes_root(), interrupted['flow'])
+                return response
+            with patch.object(http.__enter__.return_value, 'post', side_effect=interrupt):
+                self.assertEqual(finish(interrupted), 'error')
+                auth_codex._codex_exchange_authorization_code.assert_not_called()
+            with patch.object(cp, 'label_from_token', return_value='wrong@example.test'):
+                self.assertEqual(finish(begin()), 'error')
+            self.assertEqual(before, auth.read_credential_pool(provider))
+            flow = begin()
+            self.assertEqual(self.client.post(path + 'step', json=flow).json()['status'], 'pending')
+            self.assertEqual(before, auth.read_credential_pool(provider))
+            self.assertEqual(finish(flow), 'done')
+            self.assertEqual(finish(flow), 'error')
+            self.assertEqual(finish(begin()), 'error')
+        rows = auth.read_credential_pool(provider)
+        self.assertEqual(rows[:-1], before)
+        self.assertEqual(rows[-1]['label'], email)
+        self.assertEqual(rows[-1]['source'], 'manual:device_code')
+        self.assertEqual(rows[-1]['access_token'], fresh['access_token'])
+        self.assertTrue((self.home / 'auth.json').exists())
+
     def test_standalone_park_capability_is_not_companion_management(self):
         self._shared_codex_pool()
         with patch.object(self.api.account_pool, '_refresh_inventory'):

@@ -112,7 +112,8 @@
       }
       if (path.startsWith('/latest-chat')) throw new Error('Open chats in Hermes, not the preview.')
       if (path === '/account-pool/key-options') return { providers: [{ provider: 'grok-build', models: [OPUS.model, SOL.model] }] }
-      if (path === '/account-pool') return { accounts, management: true, signin: [] }
+      if (path === '/account-pool') return { accounts, management: true, signin: [], codex_signin: true }
+      if (path === '/account-pool/signin/start') throw new Error('Sign-in is disabled in this preview.')
       if (path === '/account-pool/alias') accounts = accounts.map(a => a.provider === body.provider && a.id === body.id
         ? { ...a, alias: body.alias || null } : a)
       if (path === '/account-pool/delete') accounts = accounts.filter(a => a.id !== body.id)

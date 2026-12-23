@@ -1523,6 +1523,45 @@ test('account pool polls without overlap and reflects a new backend ranking', as
   assert.deepEqual(names(), ['Second', 'First'])
 })
 
+test('Add Account reads one Codex email locally and sends only the confirmed sign-in fields', async t => {
+  const backend = makeBackend()
+  backend.accounts = () => ({ accounts: [], management: false, codex_signin: true, signin: [] })
+  backend.signin = path => path.endsWith('/start') ? { flow: 'codex_example', kind: 'device', user_code: 'TEST-ONLY', url: 'https://auth.openai.com/codex/device' } : { ok: true }
+  const page = await mount(t, backend)
+  const button = text => [...page.querySelectorAll('button')].find(el => el.textContent.endsWith(text))
+  await act(async () => button('Add Account').click())
+  const file = page.querySelector('input[type="file"]')
+  assert.ok(file, 'native sign-in needs no companion')
+  assert.match(file.accept, /\.json/)
+  const read = async (source, size = 120) => {
+    Object.defineProperty(file, 'files', { configurable: true, value: [{ name: 'example.json', size, text: async () => source }] })
+    await act(async () => fire(file, 'change'))
+  }
+  const email = 'user+extra@example.test'
+  const row = { platform: 'openai', type: 'oauth', credentials: { email, access_token: 'NEVER-SEND', refresh_token: 'NEVER-SEND' } }
+  await read('{broken')
+  assert.ok(page.querySelector('.bm-modal [role="alert"]'))
+  await read(JSON.stringify(row), 2000000)
+  assert.match(page.querySelector('.bm-modal').textContent, /1 MB/)
+  await read(JSON.stringify({accounts:[{platform:'anthropic',name:email}]}))
+  assert.ok(button('Start sign-in').disabled)
+  await read(JSON.stringify({accounts:[row, {platform:'openai',name:'second@example.test'}]}))
+  const choice = page.querySelector('[aria-label="Codex account from JSON"]')
+  assert.ok(choice && button('Start sign-in').disabled)
+  assert.match(page.querySelector('.bm-modal').textContent, /2 Codex emails found/)
+  await act(async () => setValue(choice, email))
+  assert.equal(page.querySelector('input[type="email"]').value, email)
+  await read('\uFEFF' + JSON.stringify({ accounts: [row] }))
+  assert.equal(page.querySelector('input[type="email"]').value, email)
+  assert.ok(!backend.calls.some(c => c.method === 'POST'))
+  await act(async () => button('Start sign-in').click())
+  assert.deepEqual(backend.calls.find(c => c.path.endsWith('/signin/start')).body,
+    { provider: 'openai-codex', method: 'device', label: email })
+  assert.doesNotMatch(JSON.stringify(backend.calls) + page.innerHTML + JSON.stringify(window.localStorage), /NEVER-SEND/)
+  await act(async () => button('Cancel').click())
+  assert.ok(backend.calls.some(c => c.path.endsWith('/signin/cancel')))
+})
+
 test('Add Account completes through provider OAuth without storing authorization data', async t => {
   const backend = makeBackend()
   let saved = false

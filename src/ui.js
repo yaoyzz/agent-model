@@ -1394,6 +1394,25 @@ function createAgentModelApp(env) {
   const resetText = ts => new Date(ts * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   const methodNames = { browser: 'Browser (same computer)', device: 'Device code', code: 'Authorization code' }
 
+  // Decode locally. Only email strings survive this function; never POST, log,
+  // cache, or spread the original object (exports can contain credentials).
+  function codexEmails(text) {
+    const doc = JSON.parse(text.replace(/^\uFEFF/, ''))
+    const rows = Array.isArray(doc) ? doc : doc?.accounts ?? doc?.data?.accounts ?? [doc]
+    const found = new Map()
+    if (!Array.isArray(rows)) return []
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue
+      const platform = row.platform || row.provider
+      if (platform && !/^(openai|openai-codex|codex)$/i.test(platform)) continue
+      if (row.type && !/^(oauth|codex|openai-codex|chatgpt)$/i.test(row.type)) continue
+      const email = [row.credentials?.email, row.email, row.extra?.email, row.account?.email, row.name, row.label]
+        .find(v => typeof v === 'string' && v.length <= 128 && /^[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[\w-]+$/.test(v.trim()))
+      if (email) found.set(email.trim().toLowerCase(), email.trim())
+    }
+    return [...found.values()]
+  }
+
   function AddAccount({ options, onClose, onAdded }) {
     const [provider, setProvider] = useState(options[0].provider)
     const methods = (options.find(o => o.provider === provider) || options[0]).methods
@@ -1405,6 +1424,27 @@ function createAgentModelApp(env) {
     const [error, setError] = useState('')
     const [busy, setBusy] = useState(false)
     const mounted = useRef(false)
+    const [emails, setEmails] = useState([])
+    const [reading, setReading] = useState(false)
+    const readAccount = async event => {
+      const file = event.target.files?.[0]
+      if (!file) return
+      event.target.value = ''
+      setLabel(''); setEmails([]); setError('')
+      if (file.size > 1024 * 1024) { setError('Choose a JSON file up to 1 MB.'); return }
+      setReading(true)
+      try {
+        const items = codexEmails(await file.text())
+        if (!mounted.current) return
+        if (!items.length) { setError('No Codex email found. Enter the email manually or choose another file.'); return }
+        setProvider('openai-codex'); setMethod(''); setEmails(items)
+        if (items.length === 1) setLabel(items[0])
+      } catch (_) {
+        if (mounted.current) setError('Could not read that JSON file. Choose a valid account export.')
+      } finally {
+        if (mounted.current) setReading(false)
+      }
+    }
     const flowRef = useRef(null)
     const pending = useRef(false)
     const cancel = useCallback(fid => poolPost('/signin/cancel', { flow: fid }).catch(() => {}), [])
@@ -1416,7 +1456,7 @@ function createAgentModelApp(env) {
       }
     }, [cancel])
     const start = async () => {
-      if (pending.current || !label.trim()) return
+      if (pending.current || reading || !label.trim()) return
       pending.current = true
       setError(''); setBusy(true)
       try {
@@ -1468,7 +1508,7 @@ function createAgentModelApp(env) {
       title: 'Add Account', onClose,
       footer: [h(Btn, { key: 'cancel', onClick: onClose }, 'Cancel'),
         !flow || flow.kind === 'code' ? h(Btn, { key: 'submit', variant: 'primary',
-          disabled: busy || !(flow ? code.trim() : label.trim()), onClick: submit }, busy ? 'Working…' : flow ? 'Verify code' : 'Start sign-in') : null]
+          disabled: busy || reading || !(flow ? code.trim() : label.trim()), onClick: submit }, busy ? 'Working…' : flow ? 'Verify code' : 'Start sign-in') : null]
     }, h('form', { onSubmit: submit },
       flow ? h(React.Fragment, null,
         h('p', { className: 'bm-muted' }, flow.kind === 'browser' ? 'Open the link on the computer running Hermes. Select the account you entered, then authorize in the browser.'
@@ -1479,10 +1519,22 @@ function createAgentModelApp(env) {
           h('input', { className: 'bm-input', type: 'password', autoComplete: 'off', maxLength: 1513, value: code, onChange: e => setCode(e.target.value) }))
           : h('p', { className: 'bm-muted', role: 'status' }, 'Waiting for provider authorization…'))
         : h(React.Fragment, null,
-          h('label', { className: 'bm-field' }, 'Provider', h('select', { className: 'bm-input', value: provider, disabled: busy,
-            onChange: e => { setProvider(e.target.value); setMethod('') } }, options.map(o => h('option', { key: o.provider, value: o.provider }, o.provider)))),
+          options.some(o => o.provider === 'openai-codex') ? h('div', { className: 'bm-field' },
+            h('label', null, 'Import Codex email from JSON',
+              h('span', { className: 'bm-json-row' },
+                h('input', { type: 'file', className: 'bm-json-file', accept: '.json,application/json',
+                  disabled: busy || reading, onChange: readAccount }),
+                h('span', { role: 'status' }, emails.length === 1 ? 'Codex email found' :
+                  emails.length ? emails.length + ' Codex emails found' : ''))),
+            h('small', null, reading ? 'Reading file…' : 'Only the email is used. Sign in with OpenAI to add the account.')) : null,
+          emails.length > 1 ? h('label', { className: 'bm-field' }, 'Choose an account',
+            h('select', { className: 'bm-input', 'aria-label': 'Codex account from JSON', disabled: busy,
+              value: emails.includes(label) ? label : '', onChange: e => setLabel(e.target.value) },
+              h('option', { value: '' }, 'Choose an email'), emails.map(email => h('option', { key: email, value: email }, email)))) : null,
+          h('label', { className: 'bm-field' }, 'Provider', h('select', { className: 'bm-input', value: provider, disabled: busy || reading,
+            onChange: e => { setProvider(e.target.value); setMethod(''); setEmails([]); setLabel('') } }, options.map(o => h('option', { key: o.provider, value: o.provider }, o.provider)))),
           h('label', { className: 'bm-field' }, 'Account email', h('input', { className: 'bm-input', type: 'email', autoFocus: true,
-            autoComplete: 'off', maxLength: 128, required: true, value: label, disabled: busy, onChange: e => setLabel(e.target.value) })),
+            autoComplete: 'off', maxLength: 128, required: true, value: label, disabled: busy || reading, onChange: e => setLabel(e.target.value) })),
           h('label', { className: 'bm-field' }, 'Sign-in method', h('select', { className: 'bm-input', value: method, disabled: busy,
             onChange: e => setMethod(e.target.value) }, methods.map(m => h('option', { key: m, value: m }, methodNames[m] || m))))),
       error ? h('div', { className: 'bm-banner bm-banner--error', role: 'alert' }, error) : null,
@@ -1853,6 +1905,7 @@ function createAgentModelApp(env) {
     // An API key is metered on this machine, so its status is always current.
     const verified = row => ['Active', 'Available'].includes(row.status) &&
       (row.provider === 'grok-build' || [row.session, row.weekly].some(q => Number.isFinite(q?.remaining)))
+    const signins = data?.codex_signin ? [{ provider: 'openai-codex', methods: ['device'] }] : data?.signin
     const rotating = data?.accounts.filter(row => verified(row) && row.in_rotation !== false).length
     return h('section', { className: 'bm-zone bm-pool', 'aria-label': 'Account Config' },
       h('div', { className: 'bm-card-head' }, h('h2', { className: 'bm-card-title' }, 'Account Config',
@@ -1862,7 +1915,7 @@ function createAgentModelApp(env) {
             onClick: () => setReveal(!reveal) }, (reveal ? 'Hide' : 'Show') + ' hidden (' + count + ')') : null,
           h(Btn, { variant: 'ghost', onClick: load, disabled: busy, 'aria-label': 'Refresh Account Config' }, 'Refresh'),
           data?.can_add_key ? h(Btn, { icon: '+', disabled: busy, onClick: () => setKeyDialog({}) }, 'Add API Key') : null,
-          h(Btn, { variant: 'primary', icon: '+', disabled: !data?.signin?.length || busy, onClick: () => setAdd(data.signin) }, 'Add Account'))),
+          h(Btn, { variant: 'primary', icon: '+', disabled: !signins?.length || busy, onClick: () => setAdd(signins) }, 'Add Account'))),
       error ? h('div', { role: 'alert', className: 'bm-banner bm-banner--error' }, error) : null,
       resetNotice ? h('div', { role: 'status', className: 'bm-banner' }, resetNotice,
         h(Btn, { variant: 'ghost', onClick: () => setResetNotice('') }, 'Dismiss')) : null,
@@ -2696,6 +2749,9 @@ const AGENT_MODEL_CSS = `
 @media (prefers-reduced-motion: reduce) { .bm-refresh-icon--spin { animation: none; opacity: .5; } }
 .bm-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; font-size: 12px; color: var(--bm-muted); min-width: 0; }
 .bm-field > span { font-weight: 500; }
+.bm-json-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0 2px; }
+.bm-json-file { width: 104px; font: inherit; color: transparent; }
+.bm-json-file::file-selector-button { width: 100%; background: var(--bm-input-bg); color: var(--bm-fg); font: inherit; padding: 6px 10px; border: 1px solid var(--bm-border); border-radius: 6px; cursor: pointer; }
 .bm-field-row { display: flex; gap: 10px; }
 .bm-field-row > .bm-field:first-child { width: 24%; flex-shrink: 0; }
 /* Avoid intrinsic size containment on the editor's controls: a shrink-to-fit host

@@ -111,6 +111,7 @@ def _load_core(filename="agent_model_core.py"):
 
 core = _load_core()
 account_pool = _load_core("account_pool.py")
+codex_signin = _load_core("codex_signin.py")
 profile_enable = _load_core("profile_enable.py")
 agent_editor = _load_core("agent_editor.py")
 routing = _load_core("routing.py")
@@ -1347,6 +1348,7 @@ def get_account_pool():
             except (Exception, SystemExit):
                 log.warning('agent-model: could not reconcile abandoned sign-ins')
         result = account_pool.inventory(root, live, api, block, homes=homes.values(), claude=claude)
+        result['codex_signin'] = not block and not result['signin'] and codex_signin.available()
         try:
             aliases = _aliases()
         except (OSError, ValueError):
@@ -1517,16 +1519,24 @@ def set_account_parked(body: dict = Body(...)):
 
 @router.post('/account-pool/signin/start')
 def start_account_signin(body: dict = Body(...)):
-    api = _pool_backend(required=True, signin=True)
+    if set(body) != {'provider', 'method', 'label'}:
+        raise HTTPException(400, 'Only provider, method and account email are accepted.')
+    api = _pool_backend()
     provider, method, label = (body.get(k) for k in ('provider', 'method', 'label'))
-    options = account_pool.signin_options(api)
-    if not any(provider == o['provider'] and method in o['methods'] for o in options):
+    native = (provider == codex_signin.PROVIDER and method == 'device'
+              and not (account_pool.supports_signin(api) and account_pool.signin_options(api)))
+    if native:
+        _require_signin_owner()
+    else:
+        api = _pool_backend(required=True, signin=True)
+    if not native and not any(provider == o['provider'] and method in o['methods'] for o in account_pool.signin_options(api)):
         raise HTTPException(400, 'Choose a supported provider and sign-in method.')
     if not isinstance(label, str) or not re.fullmatch(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+\.[\w-]+", label.strip()) or len(label) > 128:
         raise HTTPException(400, 'Enter the account email used for sign-in.')
     root, pending = _hermes_root(), _pool_files()[1]
     try:
-        result = account_pool.signin_start(api, root, pending, provider, method, label.strip())
+        result = (codex_signin.start(root, label.strip()) if native else
+                  account_pool.signin_start(api, root, pending, provider, method, label.strip()))
     except (Exception, SystemExit):
         raise HTTPException(502, 'Could not start provider sign-in. Check for an existing sign-in or try the Hermes CLI.') from None
     if result is None:
@@ -1539,7 +1549,10 @@ def start_account_signin(body: dict = Body(...)):
     if not valid:
         if isinstance(fid, str):
             try:
-                account_pool.signin_cancel(api, root, pending, fid)
+                if native:
+                    codex_signin.cancel(root, fid)
+                else:
+                    account_pool.signin_cancel(api, root, pending, fid)
             except (Exception, SystemExit):
                 pass
         raise HTTPException(502, 'Could not start provider sign-in. Try the Hermes CLI.')
@@ -1547,6 +1560,14 @@ def start_account_signin(body: dict = Body(...)):
     if kind == 'device':
         public['user_code'] = code
     return public
+
+
+def _require_signin_owner():
+    root = _hermes_root()
+    block = account_pool.management_block(root)
+    if block:
+        raise HTTPException(409, block)
+    return root
 
 
 def _signin_flow(body):
@@ -1559,6 +1580,10 @@ def _signin_flow(body):
 @router.post('/account-pool/signin/step')
 def step_account_signin(body: dict = Body(...)):
     fid = _signin_flow(body)
+    if fid.startswith(codex_signin.PREFIX):
+        if set(body) != {'flow'}:
+            raise HTTPException(400, 'Complete sign-in on the provider page.')
+        return codex_signin.step(_require_signin_owner(), fid)
     code = body.get('code', '')
     # Native Claude OAuth returns code#state. Browser sign-in uses the native local callback;
     # don't accept callback URLs or forward arbitrary input to the relay.
@@ -1579,6 +1604,9 @@ def step_account_signin(body: dict = Body(...)):
 @router.post('/account-pool/signin/cancel')
 def cancel_account_signin(body: dict = Body(...)):
     fid = _signin_flow(body)
+    if fid.startswith(codex_signin.PREFIX):
+        codex_signin.cancel(_require_signin_owner(), fid)
+        return {'ok': True}
     api = _pool_backend(required=True, signin=True)
     try:
         account_pool.signin_cancel(api, _hermes_root(), _pool_files()[1], fid)
